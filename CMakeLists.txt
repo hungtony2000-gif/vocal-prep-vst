@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(VocalPrep VERSION 4.0.0)
+project(VocalPrep VERSION 4.2.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,6 +21,10 @@ juce_add_plugin(VocalPrep
 
 target_sources(VocalPrep PRIVATE
     src/VocalPrepPlugin.cpp
+)
+
+target_compile_options(VocalPrep PUBLIC
+    $<$<CXX_COMPILER_ID:MSVC>:/utf-8>
 )
 
 target_compile_definitions(VocalPrep PUBLIC

@@ -30,6 +30,25 @@ constexpr std::array<FactoryPreset, 6> kFactoryPresets {{
     { "Voiceover - Tin Tuc / Ro Loi",true,  65.0f, 10.0f, 2.0f }
 }};
 
+struct ParamSmoother {
+    double current = 0.0;
+    double target = 0.0;
+    double coeff = 0.01;
+
+    void prepare(double sr, double timeSec, double initialVal) {
+        coeff = 1.0 - std::exp(-1.0 / std::max(1.0, timeSec * sr));
+        current = initialVal;
+        target = initialVal;
+    }
+
+    void setTarget(double v) { target = v; }
+
+    double next() {
+        current += coeff * (target - current);
+        return current;
+    }
+};
+
 struct Biquad {
     double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
     double z1 = 0.0, z2 = 0.0;
@@ -161,7 +180,7 @@ struct WarmSaturator {
 } // namespace
 
 // ============================================================================
-// AUDIO PROCESSOR (VocalPrep v3.3: Auto-Adaptive + De-Harsh + Warmth + Presets)
+// AUDIO PROCESSOR (VocalPrep v3.4: Smoothed Params + Click-Free Bypass)
 // ============================================================================
 class VocalPrepProcessor : public juce::AudioProcessor {
 public:
@@ -238,6 +257,21 @@ public:
 
     void prepareToPlay(double sampleRate, int) override {
         sr = std::max(sampleRate, 8000.0);
+
+        const double initAmt = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
+        const double initWrm = std::clamp((double)apvts.getRawParameterValue("warmth")->load() / 100.0, 0.0, 1.0);
+        const double initOut = (double)apvts.getRawParameterValue("output")->load();
+        const double initVo  = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
+        const double initPow = (apvts.getRawParameterValue("active")->load() > 0.5f) ? 1.0 : 0.0;
+
+        amountSm.prepare(sr, 0.025, initAmt);
+        warmthSm.prepare(sr, 0.025, initWrm);
+        outLinSm.prepare(sr, 0.025, dbToLin(initOut));
+        isVoSm.prepare(sr, 0.035, initVo);
+        powerSm.prepare(sr, 0.020, initPow);
+        autoMakeupSm.prepare(sr, 0.025, dbToLin(initAmt * (3.0 + initVo * 2.5)));
+        ceilingLinSm.prepare(sr, 0.035, dbToLin(-3.0 + initVo * 2.0));
+
         inEnv.setTimes(sr, 0.04, 0.30);
         midEnv.setTimes(sr, 0.025, 0.14);
         lmEnv.setTimes(sr, 0.025, 0.14);
@@ -293,8 +327,23 @@ public:
         const int numSamples = buffer.getNumSamples();
         if (numCh == 0 || numSamples == 0) return;
 
-        const bool isActive = apvts.getRawParameterValue("active")->load() > 0.5f;
-        if (!isActive) {
+        const bool targetActive = apvts.getRawParameterValue("active")->load() > 0.5f;
+        const double targetAmt  = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
+        const double targetWrm  = std::clamp((double)apvts.getRawParameterValue("warmth")->load() / 100.0, 0.0, 1.0);
+        const double targetOut  = (double)apvts.getRawParameterValue("output")->load();
+        const double targetVo   = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
+
+        powerSm.setTarget(targetActive ? 1.0 : 0.0);
+        amountSm.setTarget(targetAmt);
+        warmthSm.setTarget(targetWrm);
+        outLinSm.setTarget(dbToLin(targetOut));
+        isVoSm.setTarget(targetVo);
+        autoMakeupSm.setTarget(dbToLin(targetAmt * (3.0 + targetVo * 2.5)));
+        ceilingLinSm.setTarget(dbToLin(-3.0 + targetVo * 2.0));
+
+        // True bypass once crossfade completes
+        if (!targetActive && powerSm.current < 1e-4) {
+            powerSm.current = 0.0;
             meterLevel.store(0.0f);
             meterMud.store(0.0f);
             meterHarsh.store(0.0f);
@@ -302,53 +351,58 @@ public:
             return;
         }
 
-        const double amount = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
-        const double warmth = std::clamp((double)apvts.getRawParameterValue("warmth")->load() / 100.0, 0.0, 1.0);
-        const double outDb  = (double)apvts.getRawParameterValue("output")->load();
-        const double isVo   = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
-
-        const double hpfHz       = 75.0 + amount * (20.0 + isVo * 15.0);
-        const double gateThresh  = -52.0 + amount * 10.0;
-        const double gateRatio   = 1.0 + amount * (1.4 + isVo * 0.8);
-        const double peakRatio   = 1.0 + amount * 3.5;
-        const double peakThresh  = -13.0 - amount * 7.0;
-        const double levelRatio  = 1.0 + amount * (1.8 + isVo * 0.8);
-        const double levelThresh = -18.0 - amount * 8.0;
-        const double makeupLin   = dbToLin(amount * (3.0 + isVo * 2.5) + outDb);
-        const double ceilingDb   = -3.0 + isVo * 2.0;
-        const double ceilingLin  = dbToLin(ceilingDb);
-
         const double lvlAlpha   = 1.0 - std::exp(-1.0 / (0.55 * sr));
         const double mudAlpha   = 1.0 - std::exp(-1.0 / (0.12 * sr));
         const double harshAlpha = 1.0 - std::exp(-1.0 / (0.045 * sr));
         const double airAlpha   = 1.0 - std::exp(-1.0 / (0.80 * sr));
-        const double lvlScale   = std::min(1.0, amount * 2.5);
 
         float* chL = buffer.getWritePointer(0);
         float* chR = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
 
-        for (int i = 0; i < numSamples; ++i) {
-            double l = chL[i];
-            double r = chR ? chR[i] : l;
+        double lastEffGainDb = 0.0;
 
-            double inPk = std::max(std::abs(l), std::abs(r));
-            double inDb = linToDb(inEnv.process(inPk));
+        for (int i = 0; i < numSamples; ++i) {
+            const double amount     = amountSm.next();
+            const double warmth     = warmthSm.next();
+            const double outLin     = outLinSm.next();
+            const double isVo       = isVoSm.next();
+            const double wetMix     = powerSm.next();
+            const double makeupLin  = autoMakeupSm.next() * outLin;
+            const double ceilingDb  = -3.0 + isVo * 2.0;
+            const double ceilingLin = ceilingLinSm.next();
+
+            const double hpfHz       = 75.0 + amount * (20.0 + isVo * 15.0);
+            const double gateThresh  = -52.0 + amount * 10.0;
+            const double gateRatio   = 1.0 + amount * (1.4 + isVo * 0.8);
+            const double peakRatio   = 1.0 + amount * 3.5;
+            const double peakThresh  = -13.0 - amount * 7.0;
+            const double levelRatio  = 1.0 + amount * (1.8 + isVo * 0.8);
+            const double levelThresh = -18.0 - amount * 8.0;
+            const double lvlScale    = std::min(1.0, amount * 2.5);
+
+            const double l = chL[i];
+            const double r = chR ? chR[i] : l;
+            const double dry[2] = { l, r };
+
+            const double inPk = std::max(std::abs(l), std::abs(r));
+            const double inDb = linToDb(inEnv.process(inPk));
             if (inDb > -45.0) {
-                double desired = std::clamp(-18.0 - inDb, -12.0, 20.0);
+                const double desired = std::clamp(-18.0 - inDb, -12.0, 20.0);
                 autoGainDb += lvlAlpha * (desired - autoGainDb);
             }
-            double effGainDb = autoGainDb * lvlScale;
-            double gLin = dbToLin(effGainDb);
+            const double effGainDb = autoGainDb * lvlScale;
+            lastEffGainDb = effGainDb;
+            const double gLin = dbToLin(effGainDb);
 
-            double x[2] = { hpf[0].process(l * gLin), hpf[1].process(r * gLin) };
-            double m = 0.5 * (x[0] + x[1]);
+            const double x[2] = { hpf[0].process(l * gLin), hpf[1].process(r * gLin) };
+            const double m = 0.5 * (x[0] + x[1]);
 
-            double midDb = linToDb(midEnv.process(bpMid.process(m)));
-            double lmDb  = linToDb(lmEnv.process(bpLm.process(m)));
-            double umDb  = linToDb(umEnv.process(bpUm.process(m)));
-            double h1Db  = linToDb(h1Env.process(bpH1.process(m)));
-            double h2Db  = linToDb(h2Env.process(bpH2.process(m)));
-            double hiDb  = linToDb(hiEnv.process(bpHi.process(m)));
+            const double midDb = linToDb(midEnv.process(bpMid.process(m)));
+            const double lmDb  = linToDb(lmEnv.process(bpLm.process(m)));
+            const double umDb  = linToDb(umEnv.process(bpUm.process(m)));
+            const double h1Db  = linToDb(h1Env.process(bpH1.process(m)));
+            const double h2Db  = linToDb(h2Env.process(bpH2.process(m)));
+            const double hiDb  = linToDb(hiEnv.process(bpHi.process(m)));
 
             double targetLm = 0.0, targetUm = 0.0;
             double targetH1 = 0.0, targetH2 = 0.0;
@@ -364,7 +418,7 @@ public:
             h2CutDb += harshAlpha * (targetH2 - h2CutDb);
 
             if (midDb > -38.0 && (hiDb - midDb) < -5.0) {
-                double targetAir = std::clamp((-14.0 - (hiDb - midDb)) * 0.55, -1.5, 4.0) * amount;
+                const double targetAir = std::clamp((-14.0 - (hiDb - midDb)) * 0.55, -1.5, 4.0) * amount;
                 airGainDb += airAlpha * (targetAir - airGainDb);
             }
 
@@ -382,9 +436,9 @@ public:
             for (int c = 0; c < numCh; ++c) {
                 double s = x[c];
 
-                double gDb = linToDb(gateEnv[c].process(s));
-                double below = std::max(0.0, gateThresh - gDb);
-                double atten = std::min(16.0, below * (gateRatio - 1.0));
+                const double gDb = linToDb(gateEnv[c].process(s));
+                const double below = std::max(0.0, gateThresh - gDb);
+                const double atten = std::min(16.0, below * (gateRatio - 1.0));
                 s *= dbToLin(-atten);
 
                 s = eqLm[c].process(s);
@@ -392,13 +446,13 @@ public:
                 s = eqH1[c].process(s);
                 s = eqH2[c].process(s);
 
-                double sib = bpSib[c].process(s);
-                double sibDb = linToDb(sibEnv[c].process(sib));
-                double bodyDb = linToDb(bodyEnv[c].process(bpBody[c].process(s)));
+                const double sib = bpSib[c].process(s);
+                const double sibDb = linToDb(sibEnv[c].process(sib));
+                const double bodyDb = linToDb(bodyEnv[c].process(bpBody[c].process(s)));
                 if (sibDb > -45.0) {
-                    double dThresh = -6.0 - amount * 6.0;
-                    double over = std::max(0.0, (sibDb - bodyDb) - dThresh);
-                    double redDb = std::min(8.0, over * amount * 0.85);
+                    const double dThresh = -6.0 - amount * 6.0;
+                    const double over = std::max(0.0, (sibDb - bodyDb) - dThresh);
+                    const double redDb = std::min(8.0, over * amount * 0.85);
                     s -= sib * (1.0 - dbToLin(-redDb));
                 }
 
@@ -410,15 +464,17 @@ public:
                 s = limComp[c].process(s, ceilingDb, 20.0);
                 s = std::clamp(s, -ceilingLin, ceilingLin);
 
-                if (c == 0) chL[i] = (float)s;
-                else if (chR) chR[i] = (float)s;
+                const double outSample = dry[c] * (1.0 - wetMix) + s * wetMix;
+                if (c == 0) chL[i] = (float)outSample;
+                else if (chR) chR[i] = (float)outSample;
             }
         }
 
-        meterLevel.store((float)(autoGainDb * lvlScale));
-        meterMud.store((float)(-std::min(lmCutDb, umCutDb)));
-        meterHarsh.store((float)(-std::min(h1CutDb, h2CutDb)));
-        meterTone.store((float)airGainDb);
+        const float visScale = (float)powerSm.current;
+        meterLevel.store((float)lastEffGainDb * visScale);
+        meterMud.store((float)(-std::min(lmCutDb, umCutDb)) * visScale);
+        meterHarsh.store((float)(-std::min(h1CutDb, h2CutDb)) * visScale);
+        meterTone.store((float)airGainDb * visScale);
     }
 
     void getStateInformation(juce::MemoryBlock& destData) override {
@@ -449,6 +505,7 @@ public:
 
 private:
     double sr = 48000.0;
+    ParamSmoother amountSm, warmthSm, outLinSm, isVoSm, powerSm, autoMakeupSm, ceilingLinSm;
     EnvFollower inEnv, midEnv, lmEnv, umEnv, h1Env, h2Env, hiEnv;
     Biquad bpMid, bpLm, bpUm, bpH1, bpH2, bpHi;
     Biquad hpf[2], eqLm[2], eqUm[2], eqH1[2], eqH2[2], shelfAir[2], bpSib[2], bpBody[2];
@@ -506,18 +563,8 @@ public:
         return juce::Font(juce::FontOptions(12.5f));
     }
 
-    void drawButtonBackground(juce::Graphics& g, juce::Button&, const juce::Colour&,
+    void drawButtonBackground(juce::Graphics& g, juce::Button& btn, const juce::Colour&,
                               bool isHighlighted, bool isDown) override {
-        auto r = g.getClipBounds().toFloat();
-        juce::ignoreUnused(r);
-        // Filled using local bounds via fallback below
-        juce::Colour fill = isDown ? juce::Colour(0xff1b2838)
-                          : (isHighlighted ? juce::Colour(0xff161f2c) : juce::Colour(0xff0d1117));
-        g.fillAll(fill);
-    }
-
-    void drawButtonText(juce::Graphics& g, juce::TextButton& btn,
-                        bool isHighlighted, bool isDown) override {
         auto r = btn.getLocalBounds().toFloat().reduced(0.5f);
         juce::Colour fill = isDown ? juce::Colour(0xff1b2838)
                           : (isHighlighted ? juce::Colour(0xff161f2c) : juce::Colour(0xff0d1117));
@@ -525,7 +572,10 @@ public:
         g.fillRoundedRectangle(r, 6.0f);
         g.setColour(isHighlighted ? juce::Colour(0xff00e5c8).withAlpha(0.6f) : juce::Colour(0xff273345));
         g.drawRoundedRectangle(r, 6.0f, 1.0f);
+    }
 
+    void drawButtonText(juce::Graphics& g, juce::TextButton& btn,
+                        bool isHighlighted, bool) override {
         g.setColour(isHighlighted ? juce::Colour(0xff00e5c8) : juce::Colour(0xffcbd5e1));
         g.setFont(juce::Font(juce::FontOptions(13.5f)).boldened());
         g.drawText(btn.getButtonText(), btn.getLocalBounds(), juce::Justification::centred);
@@ -750,7 +800,6 @@ public:
           powerBtn(p.apvts.getParameter("active")) {
         setSize(640, 400);
 
-        // Preset selector bar in header
         presetBox.setLookAndFeel(&laf);
         presetBox.setJustificationType(juce::Justification::centredLeft);
         for (int i = 0; i < proc.getNumPrograms(); ++i)
@@ -780,18 +829,19 @@ public:
         };
         addAndMakeVisible(nextBtn);
 
-        auto setupKnob = [this](juce::Slider& s, bool mainK, bool warmK) {
+        auto setupKnob = [this](juce::Slider& s, bool mainK, bool warmK, double defaultVal) {
             s.setSliderStyle(juce::Slider::RotaryVerticalDrag);
             s.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+            s.setDoubleClickReturnValue(true, defaultVal);
             s.getProperties().set("isMain", mainK);
             s.getProperties().set("isWarm", warmK);
             s.setLookAndFeel(&laf);
             addAndMakeVisible(s);
         };
 
-        setupKnob(amountKnob, true, false);
-        setupKnob(warmthKnob, false, true);
-        setupKnob(outputKnob, false, false);
+        setupKnob(amountKnob, true,  false, 50.0);
+        setupKnob(warmthKnob, false, true,  30.0);
+        setupKnob(outputKnob, false, false, 0.0);
 
         amountAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(proc.apvts, "amount", amountKnob);
         warmthAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(proc.apvts, "warmth", warmthKnob);
@@ -840,7 +890,7 @@ public:
 
         g.setColour(juce::Colour(0xff64748b));
         g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
-        g.drawText("v3.3", 142, 15, 40, 24, juce::Justification::centredLeft);
+        g.drawText("v3.4", 142, 15, 40, 24, juce::Justification::centredLeft);
 
         // Left card (4 Meters + Target Mode)
         juce::Rectangle<float> leftCard(18.0f, 66.0f, 354.0f, 316.0f);

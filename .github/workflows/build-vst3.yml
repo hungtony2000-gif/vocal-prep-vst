@@ -1,30 +1,86 @@
-name: Build Windows VST3
+name: Build Windows VST3 (v4.0 AI + Smart Learn)
 
 on:
   push:
     paths:
-      - "dsp/**"
+      - "CMakeLists.txt"
+      - "src/**"
       - ".github/workflows/build-vst3.yml"
   workflow_dispatch:
+
+concurrency:
+  group: build-vst3-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-windows:
     runs-on: windows-2025
     steps:
-      - name: Lay ma nguon
+      - name: Lay ma nguon plugin
         uses: actions/checkout@v7
 
-      - name: Bien dich Faust sang VST3 (JUCE)
-        id: faust
-        uses: grame-cncm/faust-actions@v1
+      - name: Tai thu vien JUCE
+        uses: actions/checkout@v7
         with:
-          target: juce
-          dsp: dsp/vocal_prep.dsp
-          name: VocalPrep
+          repository: juce-framework/JUCE
+          path: JUCE
+          fetch-depth: 1
 
-      - name: Luu file zip ket qua
+      - name: Tai ma nguon DeepFilterNet3 va model ONNX
+        uses: actions/checkout@v7
+        with:
+          repository: Rikorose/DeepFilterNet
+          path: DeepFilterNet
+          fetch-depth: 1
+
+      - name: Cache thu vien Rust cho DeepFilterNet
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            DeepFilterNet/target/
+          key: ${{ runner.os }}-dfn3-${{ hashFiles('DeepFilterNet/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-dfn3-
+
+      - name: Bien dich DeepFilterNet3 C-API (df.dll)
+        working-directory: DeepFilterNet
+        run: cargo build --release -p deep_filter --features "capi,default-model,tract"
+
+      - name: Cau hinh CMake cho VocalPrep
+        run: cmake -B build -A x64
+
+      - name: Bien dich VST3 va Standalone
+        run: cmake --build build --config Release --target VocalPrep_VST3 VocalPrep_Standalone --parallel
+
+      - name: Dong goi df.dll va model ONNX vao trong goi VST3
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path "DeepFilterNet/target/release" -Filter "*df*.dll" | Select-Object -First 1
+          if (-not $dll) {
+            $dll = Get-ChildItem -Path "DeepFilterNet/target/release" -Filter "*deep_filter*.dll" | Select-Object -First 1
+          }
+          if (-not $dll) {
+            throw "Khong tim thay file DLL cua DeepFilterNet trong target/release"
+          }
+          $model = "DeepFilterNet/models/DeepFilterNet3_onnx.tar.gz"
+          $vstBinDir = "build/VocalPrep_artefacts/Release/VST3/VocalPrep.vst3/Contents/x86_64-win"
+          $standaloneDir = "build/VocalPrep_artefacts/Release/Standalone"
+
+          Copy-Item $dll.FullName "$vstBinDir/df.dll" -Force
+          Copy-Item $model "$vstBinDir/DeepFilterNet3_onnx.tar.gz" -Force
+          Copy-Item $dll.FullName "$standaloneDir/df.dll" -Force
+          Copy-Item $model "$standaloneDir/DeepFilterNet3_onnx.tar.gz" -Force
+
+          Write-Host "Da dong goi: $($dll.Name) -> df.dll va DeepFilterNet3_onnx.tar.gz"
+
+      - name: Luu file ket qua (Artifacts)
         uses: actions/upload-artifact@v7
         with:
-          name: VocalPrep-Windows-VST3
-          path: ${{ steps.faust.outputs.zip }}
-          archive: false
+          name: VocalPrep-v4-Windows-VST3
+          path: |
+            build/VocalPrep_artefacts/Release/VST3/VocalPrep.vst3
+            build/VocalPrep_artefacts/Release/Standalone

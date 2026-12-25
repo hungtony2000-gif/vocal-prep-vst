@@ -1,6 +1,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <memory>
@@ -11,6 +12,23 @@ constexpr double kPi = 3.14159265358979323846;
 
 inline double dbToLin(double db) { return std::pow(10.0, db * 0.05); }
 inline double linToDb(double lin) { return 20.0 * std::log10(std::max(lin, 1e-6)); }
+
+struct FactoryPreset {
+    const char* name;
+    bool voiceover;
+    float amount;
+    float warmth;
+    float output;
+};
+
+constexpr std::array<FactoryPreset, 6> kFactoryPresets {{
+    { "Vocal - Clean Pre-Mix",       false, 50.0f, 30.0f, 0.0f },
+    { "Vocal - Ballad / Moc",        false, 40.0f, 25.0f, 0.0f },
+    { "Vocal - Pop / Hien Dai",      false, 65.0f, 40.0f, 0.0f },
+    { "Vocal - Mic Mong / Toi",      false, 55.0f, 60.0f, 0.5f },
+    { "Voiceover - Podcast / Video", true,  60.0f, 25.0f, 1.5f },
+    { "Voiceover - Tin Tuc / Ro Loi",true,  65.0f, 10.0f, 2.0f }
+}};
 
 struct Biquad {
     double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
@@ -107,7 +125,6 @@ struct SimpleComp {
     }
 };
 
-// Tube/Tape Warmth Saturation with pre/post HF tilt (avoids harsh sibilance fuzz)
 struct WarmSaturator {
     Biquad preTilt, postTilt;
     double dcX1 = 0.0, dcY1 = 0.0;
@@ -132,7 +149,6 @@ struct WarmSaturator {
         double bias  = 0.065 * warmthAmount;
         double sat   = (std::tanh(s * drive + bias) - std::tanh(bias)) / drive;
 
-        // 1-pole DC blocker for asymmetric bias
         double clean = sat - dcX1 + 0.996 * dcY1;
         dcX1 = sat;
         dcY1 = clean;
@@ -145,7 +161,7 @@ struct WarmSaturator {
 } // namespace
 
 // ============================================================================
-// AUDIO PROCESSOR (VocalPrep v3.2: Auto-Adaptive + 2-4kHz De-Harsh + Warmth)
+// AUDIO PROCESSOR (VocalPrep v3.3: Auto-Adaptive + De-Harsh + Warmth + Presets)
 // ============================================================================
 class VocalPrepProcessor : public juce::AudioProcessor {
 public:
@@ -159,10 +175,10 @@ public:
         std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
         p.push_back(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{ "amount", 1 }, "Process",
-            juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 55.0f));
+            juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 50.0f));
         p.push_back(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{ "warmth", 1 }, "Warmth",
-            juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 35.0f));
+            juce::NormalisableRange<float>(0.0f, 100.0f, 1.0f), 30.0f));
         p.push_back(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{ "output", 1 }, "Output",
             juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
@@ -178,13 +194,39 @@ public:
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 0.0; }
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return {}; }
+
+    int getNumPrograms() override { return static_cast<int>(kFactoryPresets.size()); }
+    int getCurrentProgram() override { return currentPreset.load(); }
+    void setCurrentProgram(int index) override { applyPreset(index); }
+
+    const juce::String getProgramName(int index) override {
+        if (index >= 0 && index < static_cast<int>(kFactoryPresets.size()))
+            return kFactoryPresets[static_cast<size_t>(index)].name;
+        return {};
+    }
+
     void changeProgramName(int, const juce::String&) override {}
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
+
+    void applyPreset(int index) {
+        const int clamped = std::clamp(index, 0, static_cast<int>(kFactoryPresets.size()) - 1);
+        currentPreset.store(clamped);
+        const auto& preset = kFactoryPresets[static_cast<size_t>(clamped)];
+
+        auto setParam = [this](const char* id, float plainVal) {
+            if (auto* param = apvts.getParameter(id)) {
+                param->beginChangeGesture();
+                param->setValueNotifyingHost(param->convertTo0to1(plainVal));
+                param->endChangeGesture();
+            }
+        };
+
+        setParam("mode",   preset.voiceover ? 1.0f : 0.0f);
+        setParam("amount", preset.amount);
+        setParam("warmth", preset.warmth);
+        setParam("output", preset.output);
+    }
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override {
         const auto in = layouts.getMainInputChannelSet();
@@ -289,7 +331,6 @@ public:
             double l = chL[i];
             double r = chR ? chR[i] : l;
 
-            // 1. Gated Auto-Leveler
             double inPk = std::max(std::abs(l), std::abs(r));
             double inDb = linToDb(inEnv.process(inPk));
             if (inDb > -45.0) {
@@ -302,7 +343,6 @@ public:
             double x[2] = { hpf[0].process(l * gLin), hpf[1].process(r * gLin) };
             double m = 0.5 * (x[0] + x[1]);
 
-            // 2. Adaptive Spectral Analysis (Mud + 2-4kHz Nasal/Harsh + Auto-Tone)
             double midDb = linToDb(midEnv.process(bpMid.process(m)));
             double lmDb  = linToDb(lmEnv.process(bpLm.process(m)));
             double umDb  = linToDb(umEnv.process(bpUm.process(m)));
@@ -339,23 +379,19 @@ public:
                 }
             }
 
-            // 3. Per-channel Processing Chain
             for (int c = 0; c < numCh; ++c) {
                 double s = x[c];
 
-                // Soft Expander
                 double gDb = linToDb(gateEnv[c].process(s));
                 double below = std::max(0.0, gateThresh - gDb);
                 double atten = std::min(16.0, below * (gateRatio - 1.0));
                 s *= dbToLin(-atten);
 
-                // Dynamic Anti-Mud + Dynamic 2-4kHz De-Harsh
                 s = eqLm[c].process(s);
                 s = eqUm[c].process(s);
                 s = eqH1[c].process(s);
                 s = eqH2[c].process(s);
 
-                // Relative De-Esser
                 double sib = bpSib[c].process(s);
                 double sibDb = linToDb(sibEnv[c].process(sib));
                 double bodyDb = linToDb(bodyEnv[c].process(bpBody[c].process(s)));
@@ -366,7 +402,6 @@ public:
                     s -= sib * (1.0 - dbToLin(-redDb));
                 }
 
-                // 2-Stage Compressor -> Analog Warmth -> Auto-Tone -> Makeup -> Limiter
                 s = peakComp[c].process(s, peakThresh, peakRatio);
                 s = levelComp[c].process(s, levelThresh, levelRatio);
                 s = sat[c].process(s, warmth);
@@ -388,14 +423,21 @@ public:
 
     void getStateInformation(juce::MemoryBlock& destData) override {
         auto state = apvts.copyState();
+        state.setProperty("presetIdx", currentPreset.load(), nullptr);
         std::unique_ptr<juce::XmlElement> xml(state.createXml());
         copyXmlToBinary(*xml, destData);
     }
 
     void setStateInformation(const void* data, int sizeInBytes) override {
         std::unique_ptr<juce::XmlElement> xml(getXmlFromBinary(data, sizeInBytes));
-        if (xml != nullptr && xml->hasTagName(apvts.state.getType()))
-            apvts.replaceState(juce::ValueTree::fromXml(*xml));
+        if (xml != nullptr && xml->hasTagName(apvts.state.getType())) {
+            auto tree = juce::ValueTree::fromXml(*xml);
+            if (tree.hasProperty("presetIdx")) {
+                int savedIdx = static_cast<int>(tree.getProperty("presetIdx"));
+                currentPreset.store(std::clamp(savedIdx, 0, static_cast<int>(kFactoryPresets.size()) - 1));
+            }
+            apvts.replaceState(tree);
+        }
     }
 
     juce::AudioProcessorValueTreeState apvts;
@@ -403,6 +445,7 @@ public:
     std::atomic<float> meterMud{ 0.0f };
     std::atomic<float> meterHarsh{ 0.0f };
     std::atomic<float> meterTone{ 0.0f };
+    std::atomic<int> currentPreset{ 0 };
 
 private:
     double sr = 48000.0;
@@ -423,6 +466,71 @@ private:
 // ============================================================================
 class AntaresLookAndFeel : public juce::LookAndFeel_V4 {
 public:
+    AntaresLookAndFeel() {
+        setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff0d1117));
+        setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff273345));
+        setColour(juce::ComboBox::textColourId, juce::Colour(0xffe2e8f0));
+        setColour(juce::ComboBox::arrowColourId, juce::Colour(0xff00e5c8));
+
+        setColour(juce::PopupMenu::backgroundColourId, juce::Colour(0xff11161f));
+        setColour(juce::PopupMenu::textColourId, juce::Colour(0xffe2e8f0));
+        setColour(juce::PopupMenu::highlightedBackgroundColourId, juce::Colour(0xff18353c));
+        setColour(juce::PopupMenu::highlightedTextColourId, juce::Colour(0xff00e5c8));
+
+        setColour(juce::TextButton::buttonColourId, juce::Colour(0xff0d1117));
+        setColour(juce::TextButton::textColourOffId, juce::Colour(0xffcbd5e1));
+        setColour(juce::TextButton::textColourOnId, juce::Colour(0xff00e5c8));
+    }
+
+    void drawComboBox(juce::Graphics& g, int width, int height, bool,
+                      int, int, int, int, juce::ComboBox&) override {
+        auto r = juce::Rectangle<float>(0.0f, 0.0f, (float)width, (float)height).reduced(0.5f);
+        g.setColour(juce::Colour(0xff0d1117));
+        g.fillRoundedRectangle(r, 6.0f);
+        g.setColour(juce::Colour(0xff273345));
+        g.drawRoundedRectangle(r, 6.0f, 1.0f);
+
+        juce::Path arrow;
+        const float cx = (float)width - 14.0f;
+        const float cy = (float)height * 0.5f;
+        arrow.addTriangle(cx - 4.0f, cy - 2.0f, cx + 4.0f, cy - 2.0f, cx, cy + 3.0f);
+        g.setColour(juce::Colour(0xff00e5c8).withAlpha(0.85f));
+        g.fillPath(arrow);
+    }
+
+    juce::Font getComboBoxFont(juce::ComboBox&) override {
+        return juce::Font(juce::FontOptions(12.5f)).boldened();
+    }
+
+    juce::Font getPopupMenuFont() override {
+        return juce::Font(juce::FontOptions(12.5f));
+    }
+
+    void drawButtonBackground(juce::Graphics& g, juce::Button&, const juce::Colour&,
+                              bool isHighlighted, bool isDown) override {
+        auto r = g.getClipBounds().toFloat();
+        juce::ignoreUnused(r);
+        // Filled using local bounds via fallback below
+        juce::Colour fill = isDown ? juce::Colour(0xff1b2838)
+                          : (isHighlighted ? juce::Colour(0xff161f2c) : juce::Colour(0xff0d1117));
+        g.fillAll(fill);
+    }
+
+    void drawButtonText(juce::Graphics& g, juce::TextButton& btn,
+                        bool isHighlighted, bool isDown) override {
+        auto r = btn.getLocalBounds().toFloat().reduced(0.5f);
+        juce::Colour fill = isDown ? juce::Colour(0xff1b2838)
+                          : (isHighlighted ? juce::Colour(0xff161f2c) : juce::Colour(0xff0d1117));
+        g.setColour(fill);
+        g.fillRoundedRectangle(r, 6.0f);
+        g.setColour(isHighlighted ? juce::Colour(0xff00e5c8).withAlpha(0.6f) : juce::Colour(0xff273345));
+        g.drawRoundedRectangle(r, 6.0f, 1.0f);
+
+        g.setColour(isHighlighted ? juce::Colour(0xff00e5c8) : juce::Colour(0xffcbd5e1));
+        g.setFont(juce::Font(juce::FontOptions(13.5f)).boldened());
+        g.drawText(btn.getButtonText(), btn.getLocalBounds(), juce::Justification::centred);
+    }
+
     void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
                           float sliderPos, float startAngle, float endAngle,
                           juce::Slider& slider) override {
@@ -632,6 +740,8 @@ public:
     explicit VocalPrepEditor(VocalPrepProcessor& p)
         : AudioProcessorEditor(&p),
           proc(p),
+          prevBtn("<"),
+          nextBtn(">"),
           levelMeter("AUTO-LEVEL", -12.0f, 20.0f, true, juce::Colour(0xff38bdf8)),
           mudMeter("ANTI-MUD", 0.0f, 6.0f, false, juce::Colour(0xff00e5c8)),
           harshMeter("DE-HARSH 2-4K", 0.0f, 4.5f, false, juce::Colour(0xfff59e0b)),
@@ -639,6 +749,36 @@ public:
           modeSwitch(p.apvts.getParameter("mode")),
           powerBtn(p.apvts.getParameter("active")) {
         setSize(640, 400);
+
+        // Preset selector bar in header
+        presetBox.setLookAndFeel(&laf);
+        presetBox.setJustificationType(juce::Justification::centredLeft);
+        for (int i = 0; i < proc.getNumPrograms(); ++i)
+            presetBox.addItem(proc.getProgramName(i), i + 1);
+        presetBox.setSelectedId(proc.getCurrentProgram() + 1, juce::dontSendNotification);
+        presetBox.onChange = [this] {
+            int idx = presetBox.getSelectedId() - 1;
+            if (idx >= 0) proc.applyPreset(idx);
+        };
+        addAndMakeVisible(presetBox);
+
+        prevBtn.setLookAndFeel(&laf);
+        prevBtn.onClick = [this] {
+            int n = proc.getNumPrograms();
+            int idx = (proc.getCurrentProgram() - 1 + n) % n;
+            proc.applyPreset(idx);
+            presetBox.setSelectedId(idx + 1, juce::dontSendNotification);
+        };
+        addAndMakeVisible(prevBtn);
+
+        nextBtn.setLookAndFeel(&laf);
+        nextBtn.onClick = [this] {
+            int n = proc.getNumPrograms();
+            int idx = (proc.getCurrentProgram() + 1) % n;
+            proc.applyPreset(idx);
+            presetBox.setSelectedId(idx + 1, juce::dontSendNotification);
+        };
+        addAndMakeVisible(nextBtn);
 
         auto setupKnob = [this](juce::Slider& s, bool mainK, bool warmK) {
             s.setSliderStyle(juce::Slider::RotaryVerticalDrag);
@@ -669,6 +809,9 @@ public:
 
     ~VocalPrepEditor() override {
         stopTimer();
+        presetBox.setLookAndFeel(nullptr);
+        prevBtn.setLookAndFeel(nullptr);
+        nextBtn.setLookAndFeel(nullptr);
         amountKnob.setLookAndFeel(nullptr);
         warmthKnob.setLookAndFeel(nullptr);
         outputKnob.setLookAndFeel(nullptr);
@@ -692,12 +835,12 @@ public:
         g.setColour(juce::Colour(0xff00e5c8));
         g.fillEllipse(20.0f, 21.0f, 9.0f, 9.0f);
         g.setColour(juce::Colour(0xfff8fafc));
-        g.setFont(juce::Font(juce::FontOptions(20.0f)).boldened());
-        g.drawText("VocalPrep", 36, 12, 130, 28, juce::Justification::centredLeft);
+        g.setFont(juce::Font(juce::FontOptions(19.5f)).boldened());
+        g.drawText("VocalPrep", 36, 12, 115, 28, juce::Justification::centredLeft);
 
         g.setColour(juce::Colour(0xff64748b));
-        g.setFont(juce::Font(juce::FontOptions(11.5f)).boldened());
-        g.drawText("AUTO-ADAPTIVE STRIP  v3.2", 150, 14, 220, 26, juce::Justification::centredLeft);
+        g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
+        g.drawText("v3.3", 142, 15, 40, 24, juce::Justification::centredLeft);
 
         // Left card (4 Meters + Target Mode)
         juce::Rectangle<float> leftCard(18.0f, 66.0f, 354.0f, 316.0f);
@@ -718,7 +861,6 @@ public:
         g.setColour(juce::Colour(0xff253042));
         g.drawRoundedRectangle(rightCard, 12.0f, 1.0f);
 
-        // Process header & badge
         g.setColour(juce::Colour(0xffcbd5e1));
         g.setFont(juce::Font(juce::FontOptions(13.0f)).boldened());
         g.drawText("PROCESS", 404, 79, 100, 22, juce::Justification::centredLeft);
@@ -726,7 +868,6 @@ public:
         int amtInt = (int)std::round(proc.apvts.getRawParameterValue("amount")->load());
         drawBadge(g, { 536.0f, 79.0f, 68.0f, 22.0f }, juce::String(amtInt) + "%", juce::Colour(0xff00e5c8));
 
-        // Sub-knob labels & value badges (Antares dual-knob style)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
         g.drawText("WARMTH", 404, 266, 88, 16, juce::Justification::centred);
@@ -741,6 +882,9 @@ public:
     }
 
     void resized() override {
+        prevBtn.setBounds(206, 12, 28, 28);
+        presetBox.setBounds(238, 12, 280, 28);
+        nextBtn.setBounds(522, 12, 28, 28);
         powerBtn.setBounds(getWidth() - 48, 10, 32, 32);
 
         levelMeter.setBounds(36, 104, 318, 40);
@@ -772,6 +916,11 @@ private:
         mudMeter.setValue(proc.meterMud.load());
         harshMeter.setValue(proc.meterHarsh.load());
         toneMeter.setValue(proc.meterTone.load());
+
+        const int activePresetId = proc.getCurrentProgram() + 1;
+        if (presetBox.getSelectedId() != activePresetId)
+            presetBox.setSelectedId(activePresetId, juce::dontSendNotification);
+
         modeSwitch.repaint();
         powerBtn.repaint();
         repaint(386, 66, 236, 316);
@@ -779,6 +928,8 @@ private:
 
     VocalPrepProcessor& proc;
     AntaresLookAndFeel laf;
+    juce::TextButton prevBtn, nextBtn;
+    juce::ComboBox presetBox;
     juce::Slider amountKnob, warmthKnob, outputKnob;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> amountAtt, warmthAtt, outputAtt;
     GlowMeter levelMeter, mudMeter, harshMeter, toneMeter;

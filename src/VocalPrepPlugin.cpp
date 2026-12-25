@@ -182,7 +182,7 @@ struct WarmSaturator {
 };
 
 // ============================================================================
-// DEEPFILTERNET 3 ONNX RUNTIME ENGINE (Dynamic loader for df.dll + tar.gz)
+// DEEPFILTERNET 3 ONNX RUNTIME ENGINE (Safe static loader, NULL log_level)
 // ============================================================================
 class DeepFilterEngine {
 public:
@@ -198,21 +198,37 @@ public:
     ~DeepFilterEngine() { release(); }
 
     void release() {
+        auto& api = getApi();
         for (int c = 0; c < 2; ++c) {
-            if (states[c] && fnFree) fnFree(states[c]);
+            if (states[c] && api.freeState) api.freeState(states[c]);
             states[c] = nullptr;
         }
         ready = false;
+        preparedSr = 0.0;
     }
 
     bool prepare(int channels, double sampleRate) {
-        release();
-        numCh = std::clamp(channels, 1, 2);
+        const int targetCh = std::clamp(channels, 1, 2);
 
         if (std::abs(sampleRate - 48000.0) > 100.0) {
+            release();
             status.store(2);
             return false;
         }
+
+        // Reuse existing ONNX states if channel count and sample rate did not change
+        if (ready && targetCh == numCh && std::abs(sampleRate - preparedSr) < 1.0) {
+            for (int c = 0; c < 2; ++c) {
+                std::fill(inFifo[c].begin(), inFifo[c].end(), 0.0f);
+                std::fill(outFifo[c].begin(), outFifo[c].end(), 0.0f);
+                fifoPos[c] = 0;
+            }
+            status.store(1);
+            return true;
+        }
+
+        release();
+        numCh = targetCh;
 
         juce::File dllFile, modelFile;
         if (!locateAssets(dllFile, modelFile)) {
@@ -220,28 +236,16 @@ public:
             return false;
         }
 
-        if (!libLoaded) {
-            if (!lib.open(dllFile.getFullPathName())) {
-                status.store(0);
-                return false;
-            }
-            fnCreate       = reinterpret_cast<FnCreate>(lib.getFunction("df_create"));
-            fnGetFrameLen  = reinterpret_cast<FnGetFrameLen>(lib.getFunction("df_get_frame_length"));
-            fnProcessFrame = reinterpret_cast<FnProcessFrame>(lib.getFunction("df_process_frame"));
-            fnSetAttenLim  = reinterpret_cast<FnSetAttenLim>(lib.getFunction("df_set_atten_lim"));
-            fnFree         = reinterpret_cast<FnFree>(lib.getFunction("df_free"));
-
-            if (!fnCreate || !fnGetFrameLen || !fnProcessFrame || !fnSetAttenLim || !fnFree) {
-                lib.close();
-                status.store(0);
-                return false;
-            }
-            libLoaded = true;
+        auto& api = getApi();
+        if (!api.ensureLoaded(dllFile)) {
+            status.store(0);
+            return false;
         }
 
         const juce::String modelPath = modelFile.getFullPathName();
         for (int c = 0; c < numCh; ++c) {
-            states[c] = fnCreate(modelPath.toRawUTF8(), 12.0f, "None");
+            // CRITICAL: pass nullptr (NULL) for log_level to disable Rust logger cleanly
+            states[c] = api.create(modelPath.toRawUTF8(), 12.0f, nullptr);
             if (!states[c]) {
                 release();
                 status.store(0);
@@ -249,8 +253,8 @@ public:
             }
         }
 
-        frameLen = static_cast<int>(fnGetFrameLen(states[0]));
-        if (frameLen < 64 || frameLen > 4096) frameLen = 480;
+        frameLen = static_cast<int>(api.getFrameLen(states[0]));
+        if (frameLen < 64 || frameLen > 1024) frameLen = 480;
 
         for (int c = 0; c < 2; ++c) {
             inFifo[c].assign(static_cast<size_t>(frameLen), 0.0f);
@@ -259,6 +263,7 @@ public:
             lastLim[c] = 12.0f;
         }
 
+        preparedSr = sampleRate;
         ready = true;
         status.store(1);
         return true;
@@ -266,22 +271,24 @@ public:
 
     bool isReady() const { return ready; }
 
-    // FIFO (1 hop = 480) + DFN3 standard lookahead (2 hops = 960) = 1440 samples (30ms @ 48kHz)
+    // FIFO (1 hop = 480) + DFN3 lookahead (2 hops = 960) = 1440 samples (30ms @ 48kHz)
     int getLatencySamples() const { return ready ? (frameLen * 3) : 0; }
 
     float processSample(int ch, float sample, float attenLimDb) {
         if (!ready || ch < 0 || ch >= numCh || !states[ch]) return sample;
+        auto& api = getApi();
         int idx = fifoPos[ch];
         inFifo[ch][static_cast<size_t>(idx)] = sample;
         float out = outFifo[ch][static_cast<size_t>(idx)];
         ++idx;
 
         if (idx >= frameLen) {
-            if (std::abs(attenLimDb - lastLim[ch]) > 0.25f) {
-                fnSetAttenLim(states[ch], attenLimDb);
-                lastLim[ch] = attenLimDb;
+            const float safeLim = std::clamp(attenLimDb, 1.0f, 45.0f);
+            if (api.setAttenLim && std::abs(safeLim - lastLim[ch]) > 0.25f) {
+                api.setAttenLim(states[ch], safeLim);
+                lastLim[ch] = safeLim;
             }
-            fnProcessFrame(states[ch], inFifo[ch].data(), outFifo[ch].data());
+            api.processFrame(states[ch], inFifo[ch].data(), outFifo[ch].data());
             idx = 0;
         }
         fifoPos[ch] = idx;
@@ -289,15 +296,51 @@ public:
     }
 
 private:
+    struct DfApi {
+        juce::DynamicLibrary lib;
+        FnCreate create = nullptr;
+        FnGetFrameLen getFrameLen = nullptr;
+        FnProcessFrame processFrame = nullptr;
+        FnSetAttenLim setAttenLim = nullptr;
+        FnFree freeState = nullptr;
+        bool tried = false;
+        bool loaded = false;
+        juce::CriticalSection lock;
+
+        bool ensureLoaded(const juce::File& dllFile) {
+            const juce::ScopedLock sl(lock);
+            if (tried) return loaded;
+            tried = true;
+            if (!lib.open(dllFile.getFullPathName())) return false;
+            create       = reinterpret_cast<FnCreate>(lib.getFunction("df_create"));
+            getFrameLen  = reinterpret_cast<FnGetFrameLen>(lib.getFunction("df_get_frame_length"));
+            processFrame = reinterpret_cast<FnProcessFrame>(lib.getFunction("df_process_frame"));
+            setAttenLim  = reinterpret_cast<FnSetAttenLim>(lib.getFunction("df_set_atten_lim"));
+            freeState    = reinterpret_cast<FnFree>(lib.getFunction("df_free"));
+            if (!create || !getFrameLen || !processFrame || !freeState) {
+                lib.close();
+                return false;
+            }
+            loaded = true;
+            return true;
+        }
+    };
+
+    static DfApi& getApi() {
+        static DfApi api;
+        return api;
+    }
+
     static bool locateAssets(juce::File& outDll, juce::File& outModel) {
         std::vector<juce::File> dirs;
-        auto appFile = juce::File::getSpecialLocation(juce::File::currentApplicationFile);
+        // Prefer currentExecutableFile first (resolves directly to the .vst3 binary folder)
         auto exeFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        auto appFile = juce::File::getSpecialLocation(juce::File::currentApplicationFile);
 
+        dirs.push_back(exeFile.getParentDirectory());
+        dirs.push_back(exeFile.getParentDirectory().getParentDirectory().getChildFile("Resources"));
         dirs.push_back(appFile.getParentDirectory());
         dirs.push_back(appFile.getChildFile("Contents").getChildFile("x86_64-win"));
-        dirs.push_back(appFile.getParentDirectory().getParentDirectory().getChildFile("Resources"));
-        dirs.push_back(exeFile.getParentDirectory());
 
         for (const auto& d : dirs) {
             auto candDll   = d.getChildFile("df.dll");
@@ -311,17 +354,10 @@ private:
         return false;
     }
 
-    juce::DynamicLibrary lib;
-    bool libLoaded = false;
     bool ready = false;
+    double preparedSr = 0.0;
     int numCh = 1;
     int frameLen = 480;
-
-    FnCreate fnCreate = nullptr;
-    FnGetFrameLen fnGetFrameLen = nullptr;
-    FnProcessFrame fnProcessFrame = nullptr;
-    FnSetAttenLim fnSetAttenLim = nullptr;
-    FnFree fnFree = nullptr;
 
     void* states[2] = { nullptr, nullptr };
     std::vector<float> inFifo[2], outFifo[2];
@@ -335,7 +371,7 @@ private:
 class SmartSpectrumLearner {
 public:
     static constexpr int kN = 2048;
-    static constexpr int kTargetFrames = 115; // ~4.9s of active voice @ 48kHz
+    static constexpr int kTargetFrames = 115;
 
     // 0 = READY, 1 = SCANNING, 2 = LOCKED
     std::atomic<int> state{ 0 };
@@ -455,7 +491,6 @@ private:
         int bestBin = -1;
         double bestVal = 0.0;
         for (int b = bLo; b <= bHi; ++b) {
-            // 3-bin smooth for stable resonance detection
             double val = 0.25 * accSpec[static_cast<size_t>(b - 1)]
                        + 0.50 * accSpec[static_cast<size_t>(b)]
                        + 0.25 * accSpec[static_cast<size_t>(b + 1)];
@@ -496,7 +531,7 @@ private:
 } // namespace
 
 // ============================================================================
-// AUDIO PROCESSOR (VocalPrep v4.0: DeepFilterNet3 ONNX + Smart Learn + Match)
+// AUDIO PROCESSOR (VocalPrep v4.1: Stable DeepFilterNet3 + Smart Learn + Match)
 // ============================================================================
 class VocalPrepProcessor : public juce::AudioProcessor {
 public:
@@ -580,91 +615,98 @@ public:
     }
 
     void prepareToPlay(double sampleRate, int) override {
-        const juce::SpinLock::ScopedLockType lock(dspLock);
-        sr = std::max(sampleRate, 8000.0);
-        const int activeCh = std::clamp(getTotalNumInputChannels(), 1, 2);
+        int newLatency = 0;
+        {
+            const juce::SpinLock::ScopedLockType lock(dspLock);
+            sr = std::max(sampleRate, 8000.0);
+            const int activeCh = std::clamp(getTotalNumInputChannels(), 1, 2);
 
-        dfEngine.prepare(activeCh, sr);
-        dryDelaySamples = dfEngine.getLatencySamples();
-        setLatencySamples(dryDelaySamples);
+            dfEngine.prepare(activeCh, sr);
+            dryDelaySamples = std::clamp(dfEngine.getLatencySamples(), 0, kMaxDryDelay - 1);
+            newLatency = dryDelaySamples;
 
-        for (int c = 0; c < 2; ++c) {
-            dryDelayBuf[c].fill(0.0);
-            dryDelayWrite[c] = 0;
+            for (int c = 0; c < 2; ++c) {
+                dryDelayBuf[c].fill(0.0);
+                dryDelayWrite[c] = 0;
+            }
+
+            learner.prepare(sr);
+
+            const double initAmt = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
+            const double initAi  = std::clamp((double)apvts.getRawParameterValue("aiClean")->load() / 100.0, 0.0, 1.0);
+            const double initWrm = std::clamp((double)apvts.getRawParameterValue("warmth")->load() / 100.0, 0.0, 1.0);
+            const double initOut = (double)apvts.getRawParameterValue("output")->load();
+            const double initVo  = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
+            const double initPow = (apvts.getRawParameterValue("active")->load() > 0.5f) ? 1.0 : 0.0;
+
+            amountSm.prepare(sr, 0.025, initAmt);
+            aiCleanSm.prepare(sr, 0.030, initAi);
+            warmthSm.prepare(sr, 0.025, initWrm);
+            outLinSm.prepare(sr, 0.025, dbToLin(initOut));
+            isVoSm.prepare(sr, 0.035, initVo);
+            powerSm.prepare(sr, 0.020, initPow);
+            autoMakeupSm.prepare(sr, 0.025, dbToLin(initAmt * (3.0 + initVo * 2.5)));
+            ceilingLinSm.prepare(sr, 0.035, dbToLin(-3.0 + initVo * 2.0));
+            matchGainLinSm.prepare(sr, 0.120, 1.0);
+
+            hpfFreqSm.prepare(sr, 0.40, learner.hpfHz.load());
+            mudFreqSm.prepare(sr, 0.40, learner.mudHz.load());
+            harshFreqSm.prepare(sr, 0.40, learner.harshHz.load());
+            sibFreqSm.prepare(sr, 0.40, learner.sibHz.load());
+
+            inEnv.setTimes(sr, 0.04, 0.30);
+            midEnv.setTimes(sr, 0.025, 0.14);
+            lmEnv.setTimes(sr, 0.025, 0.14);
+            umEnv.setTimes(sr, 0.025, 0.14);
+            h1Env.setTimes(sr, 0.008, 0.080);
+            h2Env.setTimes(sr, 0.008, 0.080);
+            hiEnv.setTimes(sr, 0.04, 0.25);
+            dryRmsEnv.setTimes(sr, 0.08, 0.40);
+            wetRmsEnv.setTimes(sr, 0.08, 0.40);
+
+            bpMid.setBandpass(sr, 900.0, 0.65);
+            bpLm.setBandpass(sr, learner.mudHz.load(), 1.8);
+            bpUm.setBandpass(sr, 340.0, 1.7);
+            bpH1.setBandpass(sr, learner.harshHz.load(), 2.4);
+            bpH2.setBandpass(sr, 3700.0, 2.2);
+            bpHi.setBandpass(sr, 7000.0, 1.0);
+
+            for (int c = 0; c < 2; ++c) {
+                hpf[c].reset();
+                eqLm[c].reset();
+                eqUm[c].reset();
+                eqH1[c].reset();
+                eqH2[c].reset();
+                shelfAir[c].reset();
+                bpSib[c].setBandpass(sr, learner.sibHz.load(), 1.3);
+                bpBody[c].setBandpass(sr, 1100.0, 0.55);
+                gateEnv[c].setTimes(sr, 0.004, 0.15);
+                sibEnv[c].setTimes(sr, 0.002, 0.040);
+                bodyEnv[c].setTimes(sr, 0.004, 0.060);
+                peakComp[c].prepare(sr, 0.003, 0.045);
+                levelComp[c].prepare(sr, 0.018, 0.140);
+                limComp[c].prepare(sr, 0.0005, 0.080);
+                sat[c].prepare(sr);
+                bpSib[c].reset();
+                bpBody[c].reset();
+                gateEnv[c].reset();
+                sibEnv[c].reset();
+                bodyEnv[c].reset();
+                peakComp[c].reset();
+                levelComp[c].reset();
+                limComp[c].reset();
+            }
+            inEnv.reset(); midEnv.reset(); lmEnv.reset(); umEnv.reset();
+            h1Env.reset(); h2Env.reset(); hiEnv.reset();
+            dryRmsEnv.reset(); wetRmsEnv.reset();
+            bpMid.reset(); bpLm.reset(); bpUm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
+            autoGainDb = 0.0; lmCutDb = 0.0; umCutDb = 0.0; h1CutDb = 0.0; h2CutDb = 0.0; airGainDb = 0.0;
+            ctrlCounter = 0;
         }
 
-        learner.prepare(sr);
-
-        const double initAmt = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
-        const double initAi  = std::clamp((double)apvts.getRawParameterValue("aiClean")->load() / 100.0, 0.0, 1.0);
-        const double initWrm = std::clamp((double)apvts.getRawParameterValue("warmth")->load() / 100.0, 0.0, 1.0);
-        const double initOut = (double)apvts.getRawParameterValue("output")->load();
-        const double initVo  = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
-        const double initPow = (apvts.getRawParameterValue("active")->load() > 0.5f) ? 1.0 : 0.0;
-
-        amountSm.prepare(sr, 0.025, initAmt);
-        aiCleanSm.prepare(sr, 0.030, initAi);
-        warmthSm.prepare(sr, 0.025, initWrm);
-        outLinSm.prepare(sr, 0.025, dbToLin(initOut));
-        isVoSm.prepare(sr, 0.035, initVo);
-        powerSm.prepare(sr, 0.020, initPow);
-        autoMakeupSm.prepare(sr, 0.025, dbToLin(initAmt * (3.0 + initVo * 2.5)));
-        ceilingLinSm.prepare(sr, 0.035, dbToLin(-3.0 + initVo * 2.0));
-        matchGainLinSm.prepare(sr, 0.120, 1.0);
-
-        hpfFreqSm.prepare(sr, 0.40, learner.hpfHz.load());
-        mudFreqSm.prepare(sr, 0.40, learner.mudHz.load());
-        harshFreqSm.prepare(sr, 0.40, learner.harshHz.load());
-        sibFreqSm.prepare(sr, 0.40, learner.sibHz.load());
-
-        inEnv.setTimes(sr, 0.04, 0.30);
-        midEnv.setTimes(sr, 0.025, 0.14);
-        lmEnv.setTimes(sr, 0.025, 0.14);
-        umEnv.setTimes(sr, 0.025, 0.14);
-        h1Env.setTimes(sr, 0.008, 0.080);
-        h2Env.setTimes(sr, 0.008, 0.080);
-        hiEnv.setTimes(sr, 0.04, 0.25);
-        dryRmsEnv.setTimes(sr, 0.08, 0.40);
-        wetRmsEnv.setTimes(sr, 0.08, 0.40);
-
-        bpMid.setBandpass(sr, 900.0, 0.65);
-        bpLm.setBandpass(sr, learner.mudHz.load(), 1.8);
-        bpUm.setBandpass(sr, 340.0, 1.7);
-        bpH1.setBandpass(sr, learner.harshHz.load(), 2.4);
-        bpH2.setBandpass(sr, 3700.0, 2.2);
-        bpHi.setBandpass(sr, 7000.0, 1.0);
-
-        for (int c = 0; c < 2; ++c) {
-            hpf[c].reset();
-            eqLm[c].reset();
-            eqUm[c].reset();
-            eqH1[c].reset();
-            eqH2[c].reset();
-            shelfAir[c].reset();
-            bpSib[c].setBandpass(sr, learner.sibHz.load(), 1.3);
-            bpBody[c].setBandpass(sr, 1100.0, 0.55);
-            gateEnv[c].setTimes(sr, 0.004, 0.15);
-            sibEnv[c].setTimes(sr, 0.002, 0.040);
-            bodyEnv[c].setTimes(sr, 0.004, 0.060);
-            peakComp[c].prepare(sr, 0.003, 0.045);
-            levelComp[c].prepare(sr, 0.018, 0.140);
-            limComp[c].prepare(sr, 0.0005, 0.080);
-            sat[c].prepare(sr);
-            bpSib[c].reset();
-            bpBody[c].reset();
-            gateEnv[c].reset();
-            sibEnv[c].reset();
-            bodyEnv[c].reset();
-            peakComp[c].reset();
-            levelComp[c].reset();
-            limComp[c].reset();
-        }
-        inEnv.reset(); midEnv.reset(); lmEnv.reset(); umEnv.reset();
-        h1Env.reset(); h2Env.reset(); hiEnv.reset();
-        dryRmsEnv.reset(); wetRmsEnv.reset();
-        bpMid.reset(); bpLm.reset(); bpUm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
-        autoGainDb = 0.0; lmCutDb = 0.0; umCutDb = 0.0; h1CutDb = 0.0; h2CutDb = 0.0; airGainDb = 0.0;
-        ctrlCounter = 0;
+        // Notify host outside SpinLock to prevent re-entrant deadlock/crash in Cubase
+        if (newLatency != getLatencySamples())
+            setLatencySamples(newLatency);
     }
 
     void releaseResources() override {
@@ -742,7 +784,7 @@ public:
 
             const double rawIn[2] = { chL[i], chR ? chR[i] : chL[i] };
 
-            // Delay dry signal to stay phase/time-aligned with DeepFilterNet3 PDC
+            // Delay dry signal to stay time-aligned with DeepFilterNet3 PDC
             double dryAligned[2] = { rawIn[0], rawIn[1] };
             if (dryDelaySamples > 0) {
                 for (int c = 0; c < numCh; ++c) {
@@ -752,17 +794,20 @@ public:
                     dryAligned[c] = dryDelayBuf[c][static_cast<size_t>(rIdx)];
                     dryDelayWrite[c] = (w + 1) & (kMaxDryDelay - 1);
                 }
+                if (numCh == 1) dryAligned[1] = dryAligned[0];
             }
 
             // Stage 1: DeepFilterNet3 ONNX AI Denoise (Vocals max 24dB, Voiceover max 45dB)
-            const float attenLimDb = (aiAmt <= 0.005)
-                ? 0.0f
-                : static_cast<float>(aiAmt * (24.0 + isVo * 21.0));
+            const float attenLimDb = static_cast<float>(std::clamp(aiAmt * (24.0 + isVo * 21.0), 1.0, 45.0));
+            const double aiBlend   = std::clamp(aiAmt / 0.05, 0.0, 1.0);
 
-            double cleanIn[2] = { rawIn[0], rawIn[1] };
+            double cleanIn[2] = { dryAligned[0], dryAligned[1] };
             if (dfActive) {
-                for (int c = 0; c < numCh; ++c)
-                    cleanIn[c] = static_cast<double>(dfEngine.processSample(c, static_cast<float>(rawIn[c]), attenLimDb));
+                for (int c = 0; c < numCh; ++c) {
+                    const double dfOut = static_cast<double>(
+                        dfEngine.processSample(c, static_cast<float>(rawIn[c]), attenLimDb));
+                    cleanIn[c] = dryAligned[c] * (1.0 - aiBlend) + dfOut * aiBlend;
+                }
                 if (numCh == 1) cleanIn[1] = cleanIn[0];
             }
 
@@ -865,7 +910,6 @@ public:
             }
             wetMono /= static_cast<double>(numCh);
 
-            // Track loudness delta for honest Before/After comparison
             const double dEnv = dryRmsEnv.process(dryMono);
             const double wEnv = wetRmsEnv.process(wetMono);
             if (linToDb(dEnv) > -42.0 && linToDb(wEnv) > -42.0) {
@@ -955,7 +999,7 @@ private:
 };
 
 // ============================================================================
-// CUSTOM ANTARES-STYLE DARK UI (v4.0)
+// CUSTOM ANTARES-STYLE DARK UI (v4.1)
 // ============================================================================
 class AntaresLookAndFeel : public juce::LookAndFeel_V4 {
 public:
@@ -1026,8 +1070,8 @@ public:
         const float arcThick = isMain ? 5.5f : 3.2f;
 
         juce::Colour colA(0xff00e5c8), colB(0xff38bdf8);
-        if (theme == 1) { colA = juce::Colour(0xffa78bfa); colB = juce::Colour(0xffc084fc); } // AI Clean
-        else if (theme == 2) { colA = juce::Colour(0xfff59e0b); colB = juce::Colour(0xfffbbf24); } // Warmth
+        if (theme == 1) { colA = juce::Colour(0xffa78bfa); colB = juce::Colour(0xffc084fc); }
+        else if (theme == 2) { colA = juce::Colour(0xfff59e0b); colB = juce::Colour(0xfffbbf24); }
 
         juce::Path bgArc;
         bgArc.addCentredArc(cx, cy, radius, radius, 0.0f, startAngle, endAngle, true);
@@ -1245,7 +1289,7 @@ private:
 };
 
 // ============================================================================
-// MAIN PLUGIN EDITOR (v4.0)
+// MAIN PLUGIN EDITOR (v4.1)
 // ============================================================================
 class VocalPrepEditor : public juce::AudioProcessorEditor, private juce::Timer {
 public:
@@ -1363,7 +1407,7 @@ public:
 
         g.setColour(juce::Colour(0xff64748b));
         g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
-        g.drawText("v4.0", 136, 15, 36, 24, juce::Justification::centredLeft);
+        g.drawText("v4.1", 136, 15, 36, 24, juce::Justification::centredLeft);
 
         // Left card (Monitor + Smart Assist + Mode)
         juce::Rectangle<float> leftCard(18.0f, 66.0f, 368.0f, 366.0f);
@@ -1376,13 +1420,11 @@ public:
         g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
         g.drawText("ADAPTIVE ENGINE MONITOR", 34, 78, 200, 18, juce::Justification::centredLeft);
 
-        // AI Engine Status Pill
         const int aiStat = proc.dfEngine.status.load();
         juce::String aiTxt = (aiStat == 1) ? "AI: DFN3 ONNX" : (aiStat == 2 ? "AI: NEED 48kHz" : "AI: FALLBACK");
         juce::Colour aiCol = (aiStat == 1) ? juce::Colour(0xffa78bfa) : juce::Colour(0xfff59e0b);
         drawBadge(g, { 256.0f, 76.0f, 114.0f, 20.0f }, aiTxt, aiCol);
 
-        // Smart Assist FFT Status Box
         juce::Rectangle<float> learnBox(34.0f, 274.0f, 266.0f, 52.0f);
         g.setColour(juce::Colour(0xff0d1117));
         g.fillRoundedRectangle(learnBox, 7.0f);
@@ -1439,7 +1481,6 @@ public:
         int amtInt = (int)std::round(proc.apvts.getRawParameterValue("amount")->load());
         drawBadge(g, { 576.0f, 79.0f, 68.0f, 22.0f }, juce::String(amtInt) + "%", juce::Colour(0xff00e5c8));
 
-        // 3 sub-knob labels & readouts
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(10.5f)).boldened());
         g.drawText("AI CLEAN", 412, 304, 76, 16, juce::Justification::centred);

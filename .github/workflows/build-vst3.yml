@@ -1,0 +1,30 @@
+name: Build Windows VST3
+
+on:
+  push:
+    paths:
+      - "dsp/**"
+      - ".github/workflows/build-vst3.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-2025
+    steps:
+      - name: Lay ma nguon
+        uses: actions/checkout@v7
+
+      - name: Bien dich Faust sang VST3 (JUCE)
+        id: faust
+        uses: grame-cncm/faust-actions@v1
+        with:
+          target: juce
+          dsp: dsp/vocal_prep.dsp
+          name: VocalPrep
+
+      - name: Luu file zip ket qua
+        uses: actions/upload-artifact@v7
+        with:
+          name: VocalPrep-Windows-VST3
+          path: ${{ steps.faust.outputs.zip }}
+          archive: false

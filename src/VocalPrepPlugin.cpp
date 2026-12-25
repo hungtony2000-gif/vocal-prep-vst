@@ -15,6 +15,11 @@ constexpr double kPi = 3.14159265358979323846;
 inline double dbToLin(double db) { return std::pow(10.0, db * 0.05); }
 inline double linToDb(double lin) { return 20.0 * std::log10(std::max(lin, 1e-6)); }
 
+inline juce::Font uiFont(float height, bool bold = true) {
+    auto f = juce::Font(juce::FontOptions().withName("Segoe UI").withHeight(height));
+    return bold ? f.boldened() : f;
+}
+
 struct FactoryPreset {
     const char* name;
     bool voiceover;
@@ -137,13 +142,16 @@ struct EnvFollower {
 
 struct SimpleComp {
     EnvFollower env;
+    double lastGrDb = 0.0;
+
     void prepare(double sr, double attSec, double relSec) { env.setTimes(sr, attSec, relSec); }
-    void reset() { env.reset(); }
+    void reset() { env.reset(); lastGrDb = 0.0; }
+
     double process(double x, double threshDb, double ratio) {
         double eDb = linToDb(env.process(x));
         double over = std::max(0.0, eDb - threshDb);
-        double gainDb = -(over * (1.0 - 1.0 / std::max(1.0, ratio)));
-        return x * dbToLin(gainDb);
+        lastGrDb = over * (1.0 - 1.0 / std::max(1.0, ratio));
+        return x * dbToLin(-lastGrDb);
     }
 };
 
@@ -216,7 +224,6 @@ public:
             return false;
         }
 
-        // Reuse existing ONNX states if channel count and sample rate did not change
         if (ready && targetCh == numCh && std::abs(sampleRate - preparedSr) < 1.0) {
             for (int c = 0; c < 2; ++c) {
                 std::fill(inFifo[c].begin(), inFifo[c].end(), 0.0f);
@@ -244,7 +251,6 @@ public:
 
         const juce::String modelPath = modelFile.getFullPathName();
         for (int c = 0; c < numCh; ++c) {
-            // CRITICAL: pass nullptr (NULL) for log_level to disable Rust logger cleanly
             states[c] = api.create(modelPath.toRawUTF8(), 12.0f, nullptr);
             if (!states[c]) {
                 release();
@@ -271,7 +277,6 @@ public:
 
     bool isReady() const { return ready; }
 
-    // FIFO (1 hop = 480) + DFN3 lookahead (2 hops = 960) = 1440 samples (30ms @ 48kHz)
     int getLatencySamples() const { return ready ? (frameLen * 3) : 0; }
 
     float processSample(int ch, float sample, float attenLimDb) {
@@ -333,7 +338,6 @@ private:
 
     static bool locateAssets(juce::File& outDll, juce::File& outModel) {
         std::vector<juce::File> dirs;
-        // Prefer currentExecutableFile first (resolves directly to the .vst3 binary folder)
         auto exeFile = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
         auto appFile = juce::File::getSpecialLocation(juce::File::currentApplicationFile);
 
@@ -366,7 +370,7 @@ private:
 };
 
 // ============================================================================
-// ZERO-CLICK SMART ASSIST FFT LEARNER (2048-pt Hann FFT, ~5s active speech)
+// ZERO-CLICK SMART ASSIST FFT LEARNER (Refined F0 HPF & 5-8.5kHz Sibilance)
 // ============================================================================
 class SmartSpectrumLearner {
 public:
@@ -377,7 +381,7 @@ public:
     std::atomic<int> state{ 0 };
     std::atomic<int> progressPct{ 0 };
 
-    std::atomic<float> hpfHz{ 85.0f };
+    std::atomic<float> hpfHz{ 82.0f };
     std::atomic<float> mudHz{ 220.0f };
     std::atomic<float> harshHz{ 2800.0f };
     std::atomic<float> sibHz{ 6800.0f };
@@ -401,10 +405,10 @@ public:
     }
 
     void restoreLocked(float hpf, float mud, float harsh, float sib, float dyn) {
-        hpfHz.store(std::clamp(hpf, 70.0f, 125.0f));
-        mudHz.store(std::clamp(mud, 130.0f, 380.0f));
+        hpfHz.store(std::clamp(hpf, 72.0f, 100.0f));
+        mudHz.store(std::clamp(mud, 140.0f, 380.0f));
         harshHz.store(std::clamp(harsh, 2000.0f, 4200.0f));
-        sibHz.store(std::clamp(sib, 4500.0f, 10000.0f));
+        sibHz.store(std::clamp(sib, 5000.0f, 8500.0f));
         dynBoost.store(std::clamp(dyn, 0.0f, 0.8f));
         progressPct.store(100);
         state.store(2);
@@ -502,12 +506,39 @@ private:
         return (bestBin > 0) ? (bestBin * binHz) : fallbackHz;
     }
 
+    // Prefer the lowest significant vocal fundamental instead of 2nd-harmonic chest boom
+    double findFundamentalFreq() const {
+        const double binHz = sr / kN;
+        int bLo = std::clamp(static_cast<int>(std::floor(85.0 / binHz)), 1, kN / 2 - 1);
+        int bHi = std::clamp(static_cast<int>(std::ceil(280.0 / binHz)), bLo + 2, kN / 2 - 1);
+
+        double maxEnergy = 0.0;
+        for (int b = bLo; b <= bHi; ++b) {
+            double sm = 0.25 * accSpec[static_cast<size_t>(b - 1)]
+                      + 0.50 * accSpec[static_cast<size_t>(b)]
+                      + 0.25 * accSpec[static_cast<size_t>(b + 1)];
+            maxEnergy = std::max(maxEnergy, sm);
+        }
+        if (maxEnergy <= 1e-12) return 125.0;
+
+        const double thresh = maxEnergy * 0.25;
+        for (int b = bLo + 1; b < bHi; ++b) {
+            double prev = accSpec[static_cast<size_t>(b - 1)];
+            double cur  = accSpec[static_cast<size_t>(b)];
+            double next = accSpec[static_cast<size_t>(b + 1)];
+            double sm   = 0.25 * prev + 0.50 * cur + 0.25 * next;
+            if (sm >= thresh && cur >= prev && cur >= next)
+                return b * binHz;
+        }
+        return findPeakFreq(85.0, 260.0, 125.0);
+    }
+
     void finalizeTargets() {
-        const double f0    = findPeakFreq(85.0, 310.0, 125.0);
-        const double hpf   = std::clamp(f0 * 0.72, 75.0, 115.0);
+        const double f0    = findFundamentalFreq();
+        const double hpf   = std::clamp(f0 * 0.65, 72.0, 98.0);
         const double mud   = findPeakFreq(140.0, 380.0, 220.0);
         const double harsh = findPeakFreq(2000.0, 4200.0, 2800.0);
-        const double sib   = findPeakFreq(4800.0, 9800.0, 6800.0);
+        const double sib   = findPeakFreq(5000.0, 8500.0, 6800.0);
 
         const double avgCrest = crestSum / std::max(1, activeFrames);
         const double dBoost   = std::clamp((avgCrest - 3.6) * 0.28, 0.0, 0.75);
@@ -531,7 +562,7 @@ private:
 } // namespace
 
 // ============================================================================
-// AUDIO PROCESSOR (VocalPrep v4.1: Stable DeepFilterNet3 + Smart Learn + Match)
+// AUDIO PROCESSOR (VocalPrep v4.2)
 // ============================================================================
 class VocalPrepProcessor : public juce::AudioProcessor {
 public:
@@ -556,7 +587,7 @@ public:
             juce::ParameterID{ "output", 1 }, "Output",
             juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
         p.push_back(std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{ "mode", 1 }, "Voiceover Mode", false));
+            juce::ParameterID{ "mode", 1 }, "Voiceover Profile", false));
         p.push_back(std::make_unique<juce::AudioParameterBool>(
             juce::ParameterID{ "active", 1 }, "Power", true));
         p.push_back(std::make_unique<juce::AudioParameterBool>(
@@ -572,7 +603,7 @@ public:
 
     int getNumPrograms() override { return static_cast<int>(kFactoryPresets.size()); }
     int getCurrentProgram() override { return currentPreset.load(); }
-    void setCurrentProgram(int index) override { applyPreset(index); }
+    void setCurrentProgram(int index) override { applyPreset(index, false); }
 
     const juce::String getProgramName(int index) override {
         if (index >= 0 && index < static_cast<int>(kFactoryPresets.size()))
@@ -586,7 +617,7 @@ public:
 
     void triggerRescan() { learner.resetScan(); }
 
-    void applyPreset(int index) {
+    void applyPreset(int index, bool notifyHost = true) {
         const int clamped = std::clamp(index, 0, static_cast<int>(kFactoryPresets.size()) - 1);
         currentPreset.store(clamped);
         const auto& preset = kFactoryPresets[static_cast<size_t>(clamped)];
@@ -604,6 +635,9 @@ public:
         setParam("aiClean", preset.aiClean);
         setParam("warmth",  preset.warmth);
         setParam("output",  preset.output);
+
+        if (notifyHost)
+            updateHostDisplay(ChangeDetails().withProgramChanged(true));
     }
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override {
@@ -678,7 +712,7 @@ public:
                 eqH1[c].reset();
                 eqH2[c].reset();
                 shelfAir[c].reset();
-                bpSib[c].setBandpass(sr, learner.sibHz.load(), 1.3);
+                bpSib[c].setBandpass(sr, learner.sibHz.load(), 1.35);
                 bpBody[c].setBandpass(sr, 1100.0, 0.55);
                 gateEnv[c].setTimes(sr, 0.004, 0.15);
                 sibEnv[c].setTimes(sr, 0.002, 0.040);
@@ -701,10 +735,11 @@ public:
             dryRmsEnv.reset(); wetRmsEnv.reset();
             bpMid.reset(); bpLm.reset(); bpUm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
             autoGainDb = 0.0; lmCutDb = 0.0; umCutDb = 0.0; h1CutDb = 0.0; h2CutDb = 0.0; airGainDb = 0.0;
+            clipHoldSamples = 0;
+            lowInHoldSamples = 0;
             ctrlCounter = 0;
         }
 
-        // Notify host outside SpinLock to prevent re-entrant deadlock/crash in Cubase
         if (newLatency != getLatencySamples())
             setLatencySamples(newLatency);
     }
@@ -756,6 +791,7 @@ public:
         float* chR = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
 
         double lastEffGainDb = 0.0;
+        double blockPeakGrDb = 0.0;
 
         for (int i = 0; i < numSamples; ++i) {
             const double amount     = amountSm.next();
@@ -773,7 +809,7 @@ public:
             const double curHarshHz = harshFreqSm.next();
             const double curSibHz   = sibFreqSm.next();
 
-            const double hpfHz       = std::clamp(curHpfBase + isVo * 10.0, 70.0, 125.0);
+            const double hpfHz       = std::clamp(curHpfBase + isVo * 5.0, 72.0, 102.0);
             const double gateThresh  = -53.0 + amount * (dfActive ? 7.0 : 11.0);
             const double gateRatio   = 1.0 + amount * (dfActive ? 0.9 : (1.4 + isVo * 0.8));
             const double peakRatio   = 1.0 + amount * (3.3 + dynRatioBoost);
@@ -783,6 +819,11 @@ public:
             const double lvlScale    = std::min(1.0, amount * 2.5);
 
             const double rawIn[2] = { chL[i], chR ? chR[i] : chL[i] };
+
+            // Raw input clip detector
+            const double rawPk = std::max(std::abs(rawIn[0]), std::abs(rawIn[1]));
+            if (rawPk >= 0.985) clipHoldSamples = static_cast<int>(sr * 1.6);
+            else if (clipHoldSamples > 0) --clipHoldSamples;
 
             // Delay dry signal to stay time-aligned with DeepFilterNet3 PDC
             double dryAligned[2] = { rawIn[0], rawIn[1] };
@@ -797,7 +838,7 @@ public:
                 if (numCh == 1) dryAligned[1] = dryAligned[0];
             }
 
-            // Stage 1: DeepFilterNet3 ONNX AI Denoise (Vocals max 24dB, Voiceover max 45dB)
+            // Stage 1: DeepFilterNet3 ONNX AI Denoise
             const float attenLimDb = static_cast<float>(std::clamp(aiAmt * (24.0 + isVo * 21.0), 1.0, 45.0));
             const double aiBlend   = std::clamp(aiAmt / 0.05, 0.0, 1.0);
 
@@ -811,17 +852,24 @@ public:
                 if (numCh == 1) cleanIn[1] = cleanIn[0];
             }
 
-            // Stage 2: Zero-Click Smart Learn FFT (reads AI-cleaned voice)
+            // Stage 2: Zero-Click Smart Learn FFT
             const double monoClean = 0.5 * (cleanIn[0] + cleanIn[1]);
             learner.pushSample(monoClean);
 
-            // Stage 3: Gated Auto-Leveler
+            // Stage 3: Gated Auto-Leveler + Low Input Warning
             const double inPk = std::max(std::abs(cleanIn[0]), std::abs(cleanIn[1]));
             const double inDb = linToDb(inEnv.process(inPk));
             if (inDb > -45.0) {
                 const double desired = std::clamp(-18.0 - inDb, -12.0, 20.0);
                 autoGainDb += lvlAlpha * (desired - autoGainDb);
+                if (autoGainDb > 10.0)
+                    lowInHoldSamples = static_cast<int>(sr * 2.0);
+                else if (autoGainDb < 9.0 && lowInHoldSamples > 0)
+                    lowInHoldSamples = std::max(0, lowInHoldSamples - 8);
+            } else if (lowInHoldSamples > 0) {
+                --lowInHoldSamples;
             }
+
             const double effGainDb = autoGainDb * lvlScale;
             lastEffGainDb = effGainDb;
             const double gLin = dbToLin(effGainDb);
@@ -829,7 +877,7 @@ public:
             const double x[2] = { hpf[0].process(cleanIn[0] * gLin), hpf[1].process(cleanIn[1] * gLin) };
             const double m = 0.5 * (x[0] + x[1]);
 
-            // Stage 4: Adaptive Spectral Analysis locked to Learned Frequencies
+            // Stage 4: Adaptive Spectral Analysis
             const double midDb = linToDb(midEnv.process(bpMid.process(m)));
             const double lmDb  = linToDb(lmEnv.process(bpLm.process(m)));
             const double umDb  = linToDb(umEnv.process(bpUm.process(m)));
@@ -869,7 +917,7 @@ public:
                 }
             }
 
-            // Stage 5: Channel Processing + Level-Matched Bypass Measurement
+            // Stage 5: Channel Processing + Comp GR Metering + Level-Matched Bypass
             double wetMono = 0.0;
             double dryMono = 0.5 * (dryAligned[0] + dryAligned[numCh > 1 ? 1 : 0]);
             double wetOut[2] = { 0.0, 0.0 };
@@ -899,6 +947,8 @@ public:
 
                 s = peakComp[c].process(s, peakThresh, peakRatio);
                 s = levelComp[c].process(s, levelThresh, levelRatio);
+                blockPeakGrDb = std::max(blockPeakGrDb, peakComp[c].lastGrDb + levelComp[c].lastGrDb);
+
                 s = sat[c].process(s, warmth);
                 s = shelfAir[c].process(s);
                 s *= makeupLin;
@@ -928,9 +978,12 @@ public:
 
         const float visScale = static_cast<float>(powerSm.current);
         meterLevel.store(static_cast<float>(lastEffGainDb) * visScale);
+        meterCompGr.store(static_cast<float>(std::clamp(blockPeakGrDb, 0.0, 12.0)) * visScale);
         meterMud.store(static_cast<float>(-std::min(lmCutDb, umCutDb)) * visScale);
         meterHarsh.store(static_cast<float>(-std::min(h1CutDb, h2CutDb)) * visScale);
         meterTone.store(static_cast<float>(airGainDb) * visScale);
+
+        inputWarn.store(clipHoldSamples > 0 ? 2 : (lowInHoldSamples > 0 ? 1 : 0));
     }
 
     void getStateInformation(juce::MemoryBlock& destData) override {
@@ -956,7 +1009,7 @@ public:
             }
             if (static_cast<bool>(tree.getProperty("learnLocked", false))) {
                 learner.restoreLocked(
-                    static_cast<float>(tree.getProperty("learnHpf", 85.0f)),
+                    static_cast<float>(tree.getProperty("learnHpf", 82.0f)),
                     static_cast<float>(tree.getProperty("learnMud", 220.0f)),
                     static_cast<float>(tree.getProperty("learnHarsh", 2800.0f)),
                     static_cast<float>(tree.getProperty("learnSib", 6800.0f)),
@@ -970,9 +1023,12 @@ public:
     DeepFilterEngine dfEngine;
     SmartSpectrumLearner learner;
     std::atomic<float> meterLevel{ 0.0f };
+    std::atomic<float> meterCompGr{ 0.0f };
     std::atomic<float> meterMud{ 0.0f };
     std::atomic<float> meterHarsh{ 0.0f };
     std::atomic<float> meterTone{ 0.0f };
+    // 0 = OK, 1 = LOW INPUT, 2 = INPUT CLIP
+    std::atomic<int> inputWarn{ 0 };
     std::atomic<int> currentPreset{ 0 };
 
 private:
@@ -993,13 +1049,15 @@ private:
     SimpleComp peakComp[2], levelComp[2], limComp[2];
     WarmSaturator sat[2];
     double autoGainDb = 0.0, lmCutDb = 0.0, umCutDb = 0.0, h1CutDb = 0.0, h2CutDb = 0.0, airGainDb = 0.0;
+    int clipHoldSamples = 0;
+    int lowInHoldSamples = 0;
     int ctrlCounter = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VocalPrepProcessor)
 };
 
 // ============================================================================
-// CUSTOM ANTARES-STYLE DARK UI (v4.1)
+// CUSTOM ANTARES-STYLE DARK UI (v4.2: Segoe UI, Bipolar Output, Comp GR, No Target Mode)
 // ============================================================================
 class AntaresLookAndFeel : public juce::LookAndFeel_V4 {
 public:
@@ -1031,13 +1089,8 @@ public:
         g.fillPath(arrow);
     }
 
-    juce::Font getComboBoxFont(juce::ComboBox&) override {
-        return juce::Font(juce::FontOptions(12.0f)).boldened();
-    }
-
-    juce::Font getPopupMenuFont() override {
-        return juce::Font(juce::FontOptions(12.0f));
-    }
+    juce::Font getComboBoxFont(juce::ComboBox&) override { return uiFont(12.5f, true); }
+    juce::Font getPopupMenuFont() override { return uiFont(12.5f, false); }
 
     void drawButtonBackground(juce::Graphics& g, juce::Button& btn, const juce::Colour&,
                               bool isHighlighted, bool isDown) override {
@@ -1053,15 +1106,17 @@ public:
     void drawButtonText(juce::Graphics& g, juce::TextButton& btn,
                         bool isHighlighted, bool) override {
         g.setColour(isHighlighted ? juce::Colour(0xff00e5c8) : juce::Colour(0xffcbd5e1));
-        g.setFont(juce::Font(juce::FontOptions(11.5f)).boldened());
+        g.setFont(uiFont(11.5f, true));
         g.drawText(btn.getButtonText(), btn.getLocalBounds(), juce::Justification::centred);
     }
 
     void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
                           float sliderPos, float startAngle, float endAngle,
                           juce::Slider& slider) override {
-        const bool isMain = static_cast<bool>(slider.getProperties().getWithDefault("isMain", false));
-        const int theme   = static_cast<int>(slider.getProperties().getWithDefault("theme", 0));
+        const bool isMain    = static_cast<bool>(slider.getProperties().getWithDefault("isMain", false));
+        const bool isBipolar = static_cast<bool>(slider.getProperties().getWithDefault("isBipolar", false));
+        const int theme      = static_cast<int>(slider.getProperties().getWithDefault("theme", 0));
+
         const auto bounds = juce::Rectangle<float>((float)x, (float)y, (float)width, (float)height).reduced(isMain ? 12.0f : 5.0f);
         const float radius = std::min(bounds.getWidth(), bounds.getHeight()) * 0.5f;
         const float cx = bounds.getCentreX();
@@ -1070,17 +1125,35 @@ public:
         const float arcThick = isMain ? 5.5f : 3.2f;
 
         juce::Colour colA(0xff00e5c8), colB(0xff38bdf8);
-        if (theme == 1) { colA = juce::Colour(0xffa78bfa); colB = juce::Colour(0xffc084fc); }
+        if (theme == 1)      { colA = juce::Colour(0xffa78bfa); colB = juce::Colour(0xffc084fc); }
         else if (theme == 2) { colA = juce::Colour(0xfff59e0b); colB = juce::Colour(0xfffbbf24); }
+        else if (theme == 3) { colA = juce::Colour(0xff38bdf8); colB = juce::Colour(0xff00e5c8); }
 
         juce::Path bgArc;
         bgArc.addCentredArc(cx, cy, radius, radius, 0.0f, startAngle, endAngle, true);
         g.setColour(juce::Colour(0xff232b38));
         g.strokePath(bgArc, juce::PathStrokeType(arcThick, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-        if (sliderPos > 0.005f) {
+        // Active arc: bipolar from 12-o'clock center for OUTPUT, unipolar from start for others
+        bool drawArc = false;
+        float a0 = startAngle, a1 = angle;
+        if (isBipolar) {
+            const float midAngle = 0.5f * (startAngle + endAngle);
+            if (std::abs(sliderPos - 0.5f) > 0.004f) {
+                a0 = std::min(midAngle, angle);
+                a1 = std::max(midAngle, angle);
+                drawArc = true;
+            }
+            // Subtle center 0.0 dB marker at 12 o'clock
+            g.setColour(juce::Colour(0xff64748b));
+            g.fillEllipse(cx - 1.5f, cy - radius - 1.5f, 3.0f, 3.0f);
+        } else if (sliderPos > 0.005f) {
+            drawArc = true;
+        }
+
+        if (drawArc) {
             juce::Path valArc;
-            valArc.addCentredArc(cx, cy, radius, radius, 0.0f, startAngle, angle, true);
+            valArc.addCentredArc(cx, cy, radius, radius, 0.0f, a0, a1, true);
 
             g.setColour(colA.withAlpha(0.14f));
             g.strokePath(valArc, juce::PathStrokeType(arcThick + 8.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
@@ -1116,48 +1189,69 @@ public:
 
 class GlowMeter : public juce::Component {
 public:
-    GlowMeter(juce::String titleText, float minV, float maxV, bool isBipolar, juce::Colour accent)
-        : title(std::move(titleText)), minVal(minV), maxVal(maxV), bipolar(isBipolar), accentCol(accent) {}
+    enum class Mode { Unipolar, Bipolar, GainReduction };
+
+    GlowMeter(juce::String titleText, float minV, float maxV, Mode m, juce::Colour accent)
+        : title(std::move(titleText)), minVal(minV), maxVal(maxV), mode(m), accentCol(accent) {}
 
     void setValue(float v) {
-        value = value + 0.28f * (std::clamp(v, minVal, maxVal) - value);
+        const float clamped = std::clamp(v, minVal, maxVal);
+        const float coeff = (mode == Mode::GainReduction && clamped > value) ? 0.55f : 0.25f;
+        value = value + coeff * (clamped - value);
         repaint();
     }
 
     void paint(juce::Graphics& g) override {
         auto r = getLocalBounds().toFloat();
-        auto header = r.removeFromTop(18.0f);
+        auto header = r.removeFromTop(21.0f);
 
         g.setColour(juce::Colour(0xff94a3b8));
-        g.setFont(juce::Font(juce::FontOptions(11.5f)).boldened());
-        g.drawText(title, header.removeFromLeft(160.0f), juce::Justification::centredLeft);
+        g.setFont(uiFont(12.0f, true));
+        g.drawText(title, header.removeFromLeft(165.0f), juce::Justification::centredLeft);
 
-        juce::String numTxt = (bipolar && value >= 0.05f ? "+" : "") + juce::String(value, 1) + " dB";
-        auto pill = header.removeFromRight(64.0f).reduced(0.0f, 1.0f);
+        juce::String numTxt;
+        if (mode == Mode::Bipolar)
+            numTxt = (value >= 0.05f ? "+" : "") + juce::String(value, 1) + " dB";
+        else if (mode == Mode::GainReduction)
+            numTxt = (value >= 0.05f ? "-" : "") + juce::String(value, 1) + " dB";
+        else
+            numTxt = juce::String(value, 1) + " dB";
+
+        auto pill = header.removeFromRight(70.0f).reduced(0.0f, 0.5f);
         g.setColour(juce::Colour(0xff0d1117));
         g.fillRoundedRectangle(pill, 4.0f);
         g.setColour(juce::Colour(0xff263142));
         g.drawRoundedRectangle(pill, 4.0f, 1.0f);
         g.setColour(juce::Colour(0xffe2e8f0));
-        g.setFont(juce::Font(juce::FontOptions(10.5f)).boldened());
+        g.setFont(uiFont(11.5f, true));
         g.drawText(numTxt, pill, juce::Justification::centred);
 
-        r.removeFromTop(3.5f);
-        auto bar = r.removeFromTop(8.5f);
+        r.removeFromTop(4.0f);
+        auto bar = r.removeFromTop(9.0f);
 
         g.setColour(juce::Colour(0xff0d1117));
-        g.fillRoundedRectangle(bar, 4.25f);
+        g.fillRoundedRectangle(bar, 4.5f);
         g.setColour(juce::Colour(0xff232c3b));
-        g.drawRoundedRectangle(bar, 4.25f, 1.0f);
+        g.drawRoundedRectangle(bar, 4.5f, 1.0f);
 
         auto inner = bar.reduced(1.5f);
         float normVal = (value - minVal) / (maxVal - minVal);
-        float normZero = bipolar ? (0.0f - minVal) / (maxVal - minVal) : 0.0f;
-        float x0 = inner.getX() + normZero * inner.getWidth();
-        float x1 = inner.getX() + normVal * inner.getWidth();
+        float left = inner.getX();
+        float w = 0.0f;
 
-        float left = std::min(x0, x1);
-        float w = std::abs(x1 - x0);
+        if (mode == Mode::GainReduction) {
+            w = normVal * inner.getWidth();
+            left = inner.getRight() - w;
+        } else if (mode == Mode::Bipolar) {
+            float normZero = (0.0f - minVal) / (maxVal - minVal);
+            float x0 = inner.getX() + normZero * inner.getWidth();
+            float x1 = inner.getX() + normVal * inner.getWidth();
+            left = std::min(x0, x1);
+            w = std::abs(x1 - x0);
+        } else {
+            w = normVal * inner.getWidth();
+        }
+
         if (w > 1.0f) {
             juce::Rectangle<float> fillR(left, inner.getY(), w, inner.getHeight());
             g.setColour(accentCol.withAlpha(0.22f));
@@ -1165,10 +1259,12 @@ public:
             juce::ColourGradient grad(accentCol.darker(0.25f), fillR.getX(), fillR.getY(),
                                       accentCol.brighter(0.2f), fillR.getRight(), fillR.getY(), false);
             g.setGradientFill(grad);
-            g.fillRoundedRectangle(fillR, 2.8f);
+            g.fillRoundedRectangle(fillR, 3.0f);
         }
 
-        if (bipolar) {
+        if (mode == Mode::Bipolar) {
+            float normZero = (0.0f - minVal) / (maxVal - minVal);
+            float x0 = inner.getX() + normZero * inner.getWidth();
             g.setColour(juce::Colour(0xff64748b));
             g.fillRect(x0 - 0.75f, bar.getY() - 2.0f, 1.5f, bar.getHeight() + 4.0f);
         }
@@ -1177,50 +1273,8 @@ public:
 private:
     juce::String title;
     float minVal, maxVal, value = 0.0f;
-    bool bipolar;
+    Mode mode;
     juce::Colour accentCol;
-};
-
-class ModePillSwitch : public juce::Component {
-public:
-    explicit ModePillSwitch(juce::RangedAudioParameter* p) : param(p) {}
-
-    void paint(juce::Graphics& g) override {
-        const bool isVo = param && param->getValue() > 0.5f;
-        auto r = getLocalBounds().toFloat();
-
-        g.setColour(juce::Colour(0xff0d1117));
-        g.fillRoundedRectangle(r, 7.0f);
-        g.setColour(juce::Colour(0xff283244));
-        g.drawRoundedRectangle(r, 7.0f, 1.0f);
-
-        auto left = r.reduced(3.0f);
-        auto right = left.removeFromRight(left.getWidth() * 0.5f);
-
-        auto activeRect = isVo ? right : left;
-        g.setColour(juce::Colour(0xff00e5c8).withAlpha(0.16f));
-        g.fillRoundedRectangle(activeRect, 5.0f);
-        g.setColour(juce::Colour(0xff00e5c8).withAlpha(0.85f));
-        g.drawRoundedRectangle(activeRect, 5.0f, 1.2f);
-
-        g.setFont(juce::Font(juce::FontOptions(12.0f)).boldened());
-        g.setColour(!isVo ? juce::Colour(0xfff8fafc) : juce::Colour(0xff64748b));
-        g.drawText("VOCAL", left, juce::Justification::centred);
-        g.setColour(isVo ? juce::Colour(0xfff8fafc) : juce::Colour(0xff64748b));
-        g.drawText("VOICEOVER", right, juce::Justification::centred);
-    }
-
-    void mouseDown(const juce::MouseEvent& e) override {
-        if (!param) return;
-        float newVal = (e.position.x > getWidth() * 0.5f) ? 1.0f : 0.0f;
-        param->beginChangeGesture();
-        param->setValueNotifyingHost(newVal);
-        param->endChangeGesture();
-        repaint();
-    }
-
-private:
-    juce::RangedAudioParameter* param;
 };
 
 class MatchPillToggle : public juce::Component {
@@ -1235,7 +1289,7 @@ public:
         g.setColour(on ? juce::Colour(0xff38bdf8).withAlpha(0.85f) : juce::Colour(0xff273345));
         g.drawRoundedRectangle(r, 6.0f, 1.0f);
         g.setColour(on ? juce::Colour(0xfff8fafc) : juce::Colour(0xff64748b));
-        g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
+        g.setFont(uiFont(11.5f, true));
         g.drawText("MATCH", r, juce::Justification::centred);
     }
 
@@ -1289,7 +1343,7 @@ private:
 };
 
 // ============================================================================
-// MAIN PLUGIN EDITOR (v4.1)
+// MAIN PLUGIN EDITOR (v4.2)
 // ============================================================================
 class VocalPrepEditor : public juce::AudioProcessorEditor, private juce::Timer {
 public:
@@ -1299,14 +1353,14 @@ public:
           prevBtn("<"),
           nextBtn(">"),
           rescanBtn("RE-SCAN"),
-          levelMeter("AUTO-LEVEL", -12.0f, 20.0f, true, juce::Colour(0xff38bdf8)),
-          mudMeter("ANTI-MUD", 0.0f, 6.0f, false, juce::Colour(0xff00e5c8)),
-          harshMeter("DE-HARSH 2-4K", 0.0f, 4.5f, false, juce::Colour(0xfff59e0b)),
-          toneMeter("AUTO-TONE", -2.0f, 4.0f, true, juce::Colour(0xff2dd4bf)),
-          modeSwitch(p.apvts.getParameter("mode")),
+          levelMeter("AUTO-LEVEL",   -12.0f, 20.0f, GlowMeter::Mode::Bipolar,       juce::Colour(0xff38bdf8)),
+          compGrMeter("COMP GR",       0.0f, 12.0f, GlowMeter::Mode::GainReduction, juce::Colour(0xfff43f5e)),
+          mudMeter("ANTI-MUD",         0.0f,  6.0f, GlowMeter::Mode::Unipolar,      juce::Colour(0xff00e5c8)),
+          harshMeter("DE-HARSH 2-4K",  0.0f,  4.5f, GlowMeter::Mode::Unipolar,      juce::Colour(0xfff59e0b)),
+          toneMeter("AUTO-TONE",      -2.0f,  4.0f, GlowMeter::Mode::Bipolar,       juce::Colour(0xff2dd4bf)),
           matchToggle(p.apvts.getParameter("match")),
           powerBtn(p.apvts.getParameter("active")) {
-        setSize(680, 450);
+        setSize(680, 430);
 
         presetBox.setLookAndFeel(&laf);
         presetBox.setJustificationType(juce::Justification::centredLeft);
@@ -1315,7 +1369,7 @@ public:
         presetBox.setSelectedId(proc.getCurrentProgram() + 1, juce::dontSendNotification);
         presetBox.onChange = [this] {
             int idx = presetBox.getSelectedId() - 1;
-            if (idx >= 0) proc.applyPreset(idx);
+            if (idx >= 0) proc.applyPreset(idx, true);
         };
         addAndMakeVisible(presetBox);
 
@@ -1323,7 +1377,7 @@ public:
         prevBtn.onClick = [this] {
             int n = proc.getNumPrograms();
             int idx = (proc.getCurrentProgram() - 1 + n) % n;
-            proc.applyPreset(idx);
+            proc.applyPreset(idx, true);
             presetBox.setSelectedId(idx + 1, juce::dontSendNotification);
         };
         addAndMakeVisible(prevBtn);
@@ -1332,7 +1386,7 @@ public:
         nextBtn.onClick = [this] {
             int n = proc.getNumPrograms();
             int idx = (proc.getCurrentProgram() + 1) % n;
-            proc.applyPreset(idx);
+            proc.applyPreset(idx, true);
             presetBox.setSelectedId(idx + 1, juce::dontSendNotification);
         };
         addAndMakeVisible(nextBtn);
@@ -1341,20 +1395,22 @@ public:
         rescanBtn.onClick = [this] { proc.triggerRescan(); };
         addAndMakeVisible(rescanBtn);
 
-        auto setupKnob = [this](juce::Slider& s, bool mainK, int theme, double defaultVal) {
+        auto setupKnob = [this](juce::Slider& s, bool mainK, bool bipolarK, int theme, double defaultVal) {
             s.setSliderStyle(juce::Slider::RotaryVerticalDrag);
             s.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
             s.setDoubleClickReturnValue(true, defaultVal);
+            s.setScrollWheelEnabled(true);
             s.getProperties().set("isMain", mainK);
+            s.getProperties().set("isBipolar", bipolarK);
             s.getProperties().set("theme", theme);
             s.setLookAndFeel(&laf);
             addAndMakeVisible(s);
         };
 
-        setupKnob(amountKnob,  true,  0, 50.0);
-        setupKnob(aiCleanKnob, false, 1, 25.0);
-        setupKnob(warmthKnob,  false, 2, 30.0);
-        setupKnob(outputKnob,  false, 0, 0.0);
+        setupKnob(amountKnob,  true,  false, 0, 50.0);
+        setupKnob(aiCleanKnob, false, false, 1, 25.0);
+        setupKnob(warmthKnob,  false, false, 2, 30.0);
+        setupKnob(outputKnob,  false, true,  3, 0.0);
 
         amountAtt  = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(proc.apvts, "amount",  amountKnob);
         aiCleanAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(proc.apvts, "aiClean", aiCleanKnob);
@@ -1362,10 +1418,10 @@ public:
         outputAtt  = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(proc.apvts, "output",  outputKnob);
 
         addAndMakeVisible(levelMeter);
+        addAndMakeVisible(compGrMeter);
         addAndMakeVisible(mudMeter);
         addAndMakeVisible(harshMeter);
         addAndMakeVisible(toneMeter);
-        addAndMakeVisible(modeSwitch);
         addAndMakeVisible(matchToggle);
         addAndMakeVisible(powerBtn);
 
@@ -1402,99 +1458,107 @@ public:
         g.setColour(juce::Colour(0xff00e5c8));
         g.fillEllipse(18.0f, 21.0f, 9.0f, 9.0f);
         g.setColour(juce::Colour(0xfff8fafc));
-        g.setFont(juce::Font(juce::FontOptions(19.0f)).boldened());
-        g.drawText("VocalPrep", 34, 12, 110, 28, juce::Justification::centredLeft);
+        g.setFont(uiFont(19.5f, true));
+        g.drawText("VocalPrep", 34, 12, 108, 28, juce::Justification::centredLeft);
 
         g.setColour(juce::Colour(0xff64748b));
-        g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
-        g.drawText("v4.1", 136, 15, 36, 24, juce::Justification::centredLeft);
+        g.setFont(uiFont(11.5f, true));
+        g.drawText("v4.2", 136, 15, 36, 24, juce::Justification::centredLeft);
 
-        // Left card (Monitor + Smart Assist + Mode)
-        juce::Rectangle<float> leftCard(18.0f, 66.0f, 368.0f, 366.0f);
+        // Left card (5 Meters + Input Warning + Smart Assist)
+        juce::Rectangle<float> leftCard(18.0f, 66.0f, 376.0f, 346.0f);
         g.setColour(juce::Colour(0xff141a24));
         g.fillRoundedRectangle(leftCard, 12.0f);
         g.setColour(juce::Colour(0xff253042));
         g.drawRoundedRectangle(leftCard, 12.0f, 1.0f);
 
         g.setColour(juce::Colour(0xff64748b));
-        g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
-        g.drawText("ADAPTIVE ENGINE MONITOR", 34, 78, 200, 18, juce::Justification::centredLeft);
+        g.setFont(uiFont(11.5f, true));
+        g.drawText("ENGINE MONITOR", 34, 76, 125, 22, juce::Justification::centredLeft);
 
+        // Input Warning Badge (IN: OK / LOW INPUT / INPUT CLIP)
+        const int warn = proc.inputWarn.load();
+        if (warn == 2) {
+            drawStatusPill(g, { 164.0f, 76.0f, 92.0f, 22.0f }, "INPUT CLIP", juce::Colour(0xfff43f5e), true);
+        } else if (warn == 1) {
+            drawStatusPill(g, { 164.0f, 76.0f, 92.0f, 22.0f }, "LOW INPUT", juce::Colour(0xfff59e0b), true);
+        } else {
+            drawStatusPill(g, { 164.0f, 76.0f, 92.0f, 22.0f }, "IN: OK", juce::Colour(0xff22c55e), false);
+        }
+
+        // AI Engine Status Pill
         const int aiStat = proc.dfEngine.status.load();
-        juce::String aiTxt = (aiStat == 1) ? "AI: DFN3 ONNX" : (aiStat == 2 ? "AI: NEED 48kHz" : "AI: FALLBACK");
+        juce::String aiTxt = (aiStat == 1) ? "AI: DFN3 ONNX" : (aiStat == 2 ? "AI: NEED 48k" : "AI: FALLBACK");
         juce::Colour aiCol = (aiStat == 1) ? juce::Colour(0xffa78bfa) : juce::Colour(0xfff59e0b);
-        drawBadge(g, { 256.0f, 76.0f, 114.0f, 20.0f }, aiTxt, aiCol);
+        drawStatusPill(g, { 262.0f, 76.0f, 116.0f, 22.0f }, aiTxt, aiCol, false);
 
-        juce::Rectangle<float> learnBox(34.0f, 274.0f, 266.0f, 52.0f);
+        // Smart Assist FFT Status Box (Clean ASCII '|' + Fitted Text)
+        juce::Rectangle<float> learnBox(34.0f, 330.0f, 276.0f, 64.0f);
         g.setColour(juce::Colour(0xff0d1117));
-        g.fillRoundedRectangle(learnBox, 7.0f);
+        g.fillRoundedRectangle(learnBox, 8.0f);
         g.setColour(juce::Colour(0xff263142));
-        g.drawRoundedRectangle(learnBox, 7.0f, 1.0f);
+        g.drawRoundedRectangle(learnBox, 8.0f, 1.0f);
 
         const int lState = proc.learner.state.load();
         const int lPct   = proc.learner.progressPct.load();
 
         if (lState == 2) {
             g.setColour(juce::Colour(0xff00e5c8));
-            g.setFont(juce::Font(juce::FontOptions(10.5f)).boldened());
-            g.drawText("SMART ASSIST  •  LOCKED", 44, 280, 240, 16, juce::Justification::centredLeft);
+            g.setFont(uiFont(11.5f, true));
+            g.drawText("SMART ASSIST  |  LOCKED", 44, 338, 256, 18, juce::Justification::centredLeft);
 
-            juce::String summary = "HPF " + juce::String((int)std::round(proc.learner.hpfHz.load())) + "Hz"
-                                 + "  •  MUD " + juce::String((int)std::round(proc.learner.mudHz.load())) + "Hz"
-                                 + "  •  2-4K " + juce::String(proc.learner.harshHz.load() / 1000.0f, 1) + "k"
-                                 + "  •  SIB " + juce::String(proc.learner.sibHz.load() / 1000.0f, 1) + "k";
+            juce::String summary = "HPF " + juce::String((int)std::round(proc.learner.hpfHz.load()))
+                                 + " | MUD " + juce::String((int)std::round(proc.learner.mudHz.load()))
+                                 + " | 2-4K " + juce::String(proc.learner.harshHz.load() / 1000.0f, 1) + "k"
+                                 + " | SIB " + juce::String(proc.learner.sibHz.load() / 1000.0f, 1) + "k";
             g.setColour(juce::Colour(0xffe2e8f0));
-            g.setFont(juce::Font(juce::FontOptions(10.5f)).boldened());
-            g.drawText(summary, 44, 300, 248, 18, juce::Justification::centredLeft);
+            g.setFont(uiFont(11.5f, true));
+            g.drawFittedText(summary, 44, 362, 256, 20, juce::Justification::centredLeft, 1);
         } else {
             juce::String title = (lState == 1)
-                ? ("SMART ASSIST  •  SCANNING " + juce::String(lPct) + "%")
-                : "SMART ASSIST  •  READY (PLAY 5s)";
+                ? ("SMART ASSIST  |  SCANNING " + juce::String(lPct) + "%")
+                : "SMART ASSIST  |  READY (PLAY 5s)";
             g.setColour(lState == 1 ? juce::Colour(0xff38bdf8) : juce::Colour(0xff94a3b8));
-            g.setFont(juce::Font(juce::FontOptions(10.5f)).boldened());
-            g.drawText(title, 44, 281, 245, 16, juce::Justification::centredLeft);
+            g.setFont(uiFont(11.5f, true));
+            g.drawText(title, 44, 339, 256, 18, juce::Justification::centredLeft);
 
-            juce::Rectangle<float> pBar(44.0f, 304.0f, 246.0f, 8.0f);
+            juce::Rectangle<float> pBar(44.0f, 368.0f, 256.0f, 9.0f);
             g.setColour(juce::Colour(0xff1a2230));
-            g.fillRoundedRectangle(pBar, 4.0f);
+            g.fillRoundedRectangle(pBar, 4.5f);
             if (lPct > 0) {
                 g.setColour(juce::Colour(0xff38bdf8));
-                g.fillRoundedRectangle(pBar.withWidth(pBar.getWidth() * (lPct / 100.0f)), 4.0f);
+                g.fillRoundedRectangle(pBar.withWidth(pBar.getWidth() * (lPct / 100.0f)), 4.5f);
             }
         }
 
-        g.setColour(juce::Colour(0xff64748b));
-        g.setFont(juce::Font(juce::FontOptions(11.0f)).boldened());
-        g.drawText("TARGET MODE", 34, 344, 140, 16, juce::Justification::centredLeft);
-
-        // Right card (Process Knob + AI Clean / Warmth / Output)
-        juce::Rectangle<float> rightCard(400.0f, 66.0f, 262.0f, 366.0f);
+        // Right card (Main Process Knob + AI Clean / Warmth / Output)
+        juce::Rectangle<float> rightCard(408.0f, 66.0f, 254.0f, 346.0f);
         g.setColour(juce::Colour(0xff161d28));
         g.fillRoundedRectangle(rightCard, 12.0f);
         g.setColour(juce::Colour(0xff253042));
         g.drawRoundedRectangle(rightCard, 12.0f, 1.0f);
 
         g.setColour(juce::Colour(0xffcbd5e1));
-        g.setFont(juce::Font(juce::FontOptions(13.0f)).boldened());
-        g.drawText("PROCESS", 418, 79, 100, 22, juce::Justification::centredLeft);
+        g.setFont(uiFont(13.5f, true));
+        g.drawText("PROCESS", 424, 76, 100, 22, juce::Justification::centredLeft);
 
         int amtInt = (int)std::round(proc.apvts.getRawParameterValue("amount")->load());
-        drawBadge(g, { 576.0f, 79.0f, 68.0f, 22.0f }, juce::String(amtInt) + "%", juce::Colour(0xff00e5c8));
+        drawStatusPill(g, { 576.0f, 76.0f, 70.0f, 22.0f }, juce::String(amtInt) + "%", juce::Colour(0xff00e5c8), false);
 
         g.setColour(juce::Colour(0xff94a3b8));
-        g.setFont(juce::Font(juce::FontOptions(10.5f)).boldened());
-        g.drawText("AI CLEAN", 412, 304, 76, 16, juce::Justification::centred);
-        g.drawText("WARMTH",   493, 304, 76, 16, juce::Justification::centred);
-        g.drawText("OUTPUT",   574, 304, 76, 16, juce::Justification::centred);
+        g.setFont(uiFont(11.0f, true));
+        g.drawText("AI CLEAN", 418, 286, 78, 16, juce::Justification::centred);
+        g.drawText("WARMTH",   496, 286, 78, 16, juce::Justification::centred);
+        g.drawText("OUTPUT",   574, 286, 78, 16, juce::Justification::centred);
 
         int aiInt   = (int)std::round(proc.apvts.getRawParameterValue("aiClean")->load());
         int warmInt = (int)std::round(proc.apvts.getRawParameterValue("warmth")->load());
         float outV  = proc.apvts.getRawParameterValue("output")->load();
         juce::String outTxt = (outV >= 0.05f ? "+" : "") + juce::String(outV, 1) + " dB";
 
-        drawBadge(g, { 418.0f, 392.0f, 64.0f, 20.0f }, juce::String(aiInt) + "%",   juce::Colour(0xffa78bfa));
-        drawBadge(g, { 499.0f, 392.0f, 64.0f, 20.0f }, juce::String(warmInt) + "%", juce::Colour(0xfff59e0b));
-        drawBadge(g, { 576.0f, 392.0f, 72.0f, 20.0f }, outTxt,                      juce::Colour(0xff38bdf8));
+        drawStatusPill(g, { 423.0f, 370.0f, 68.0f, 22.0f }, juce::String(aiInt) + "%",   juce::Colour(0xffa78bfa), false);
+        drawStatusPill(g, { 501.0f, 370.0f, 68.0f, 22.0f }, juce::String(warmInt) + "%", juce::Colour(0xfff59e0b), false);
+        drawStatusPill(g, { 577.0f, 370.0f, 72.0f, 22.0f }, outTxt,                      juce::Colour(0xff38bdf8), false);
     }
 
     void resized() override {
@@ -1504,34 +1568,36 @@ public:
         matchToggle.setBounds(560, 12, 60, 28);
         powerBtn.setBounds(getWidth() - 48, 10, 32, 32);
 
-        levelMeter.setBounds(34, 106, 336, 36);
-        mudMeter.setBounds(34, 148, 336, 36);
-        harshMeter.setBounds(34, 190, 336, 36);
-        toneMeter.setBounds(34, 232, 336, 36);
-        rescanBtn.setBounds(306, 284, 64, 32);
-        modeSwitch.setBounds(34, 366, 336, 40);
+        levelMeter.setBounds(34, 108, 344, 38);
+        compGrMeter.setBounds(34, 150, 344, 38);
+        mudMeter.setBounds(34, 192, 344, 38);
+        harshMeter.setBounds(34, 234, 344, 38);
+        toneMeter.setBounds(34, 276, 344, 38);
+        rescanBtn.setBounds(316, 344, 62, 36);
 
-        amountKnob.setBounds(451, 118, 160, 160);
-        aiCleanKnob.setBounds(421, 324, 58, 58);
-        warmthKnob.setBounds(502, 324, 58, 58);
-        outputKnob.setBounds(583, 324, 58, 58);
+        amountKnob.setBounds(455, 112, 160, 160);
+        aiCleanKnob.setBounds(428, 304, 58, 58);
+        warmthKnob.setBounds(506, 304, 58, 58);
+        outputKnob.setBounds(584, 304, 58, 58);
     }
 
 private:
-    static void drawBadge(juce::Graphics& g, juce::Rectangle<float> r, const juce::String& text, juce::Colour dotCol) {
-        g.setColour(juce::Colour(0xff0d1117));
+    static void drawStatusPill(juce::Graphics& g, juce::Rectangle<float> r, const juce::String& text,
+                               juce::Colour dotCol, bool highlightBorder) {
+        g.setColour(highlightBorder ? dotCol.withAlpha(0.14f) : juce::Colour(0xff0d1117));
         g.fillRoundedRectangle(r, 5.0f);
-        g.setColour(juce::Colour(0xff273345));
+        g.setColour(highlightBorder ? dotCol.withAlpha(0.85f) : juce::Colour(0xff273345));
         g.drawRoundedRectangle(r, 5.0f, 1.0f);
         g.setColour(dotCol);
-        g.fillEllipse(r.getX() + 6.5f, r.getCentreY() - 2.5f, 5.0f, 5.0f);
+        g.fillEllipse(r.getX() + 7.0f, r.getCentreY() - 2.5f, 5.0f, 5.0f);
         g.setColour(juce::Colour(0xfff8fafc));
-        g.setFont(juce::Font(juce::FontOptions(10.8f)).boldened());
-        g.drawText(text, r.withTrimmedLeft(13.0f), juce::Justification::centred);
+        g.setFont(uiFont(11.2f, true));
+        g.drawText(text, r.withTrimmedLeft(14.0f), juce::Justification::centred);
     }
 
     void timerCallback() override {
         levelMeter.setValue(proc.meterLevel.load());
+        compGrMeter.setValue(proc.meterCompGr.load());
         mudMeter.setValue(proc.meterMud.load());
         harshMeter.setValue(proc.meterHarsh.load());
         toneMeter.setValue(proc.meterTone.load());
@@ -1540,10 +1606,9 @@ private:
         if (presetBox.getSelectedId() != activePresetId)
             presetBox.setSelectedId(activePresetId, juce::dontSendNotification);
 
-        modeSwitch.repaint();
         matchToggle.repaint();
         powerBtn.repaint();
-        repaint(18, 66, 644, 366);
+        repaint(18, 66, 644, 346);
     }
 
     VocalPrepProcessor& proc;
@@ -1552,8 +1617,7 @@ private:
     juce::ComboBox presetBox;
     juce::Slider amountKnob, aiCleanKnob, warmthKnob, outputKnob;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> amountAtt, aiCleanAtt, warmthAtt, outputAtt;
-    GlowMeter levelMeter, mudMeter, harshMeter, toneMeter;
-    ModePillSwitch modeSwitch;
+    GlowMeter levelMeter, compGrMeter, mudMeter, harshMeter, toneMeter;
     MatchPillToggle matchToggle;
     PowerGlowButton powerBtn;
 

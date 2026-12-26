@@ -190,7 +190,7 @@ struct WarmSaturator {
 };
 
 // ============================================================================
-// DEEPFILTERNET 3 ONNX RUNTIME ENGINE (Safe static loader, NULL log_level)
+// DEEPFILTERNET 3 ONNX RUNTIME ENGINE (Flush on reuse + Immediate attenLim sync)
 // ============================================================================
 class DeepFilterEngine {
 public:
@@ -224,11 +224,23 @@ public:
             return false;
         }
 
+        auto& api = getApi();
+
+        // Reuse ONNX states when layout matches, flushing 4 silent frames to clear history cleanly
         if (ready && targetCh == numCh && std::abs(sampleRate - preparedSr) < 1.0) {
+            std::vector<float> zeroIn(static_cast<size_t>(frameLen), 0.0f);
+            std::vector<float> zeroOut(static_cast<size_t>(frameLen), 0.0f);
+            for (int c = 0; c < numCh; ++c) {
+                if (states[c] && api.processFrame) {
+                    for (int f = 0; f < 4; ++f)
+                        api.processFrame(states[c], zeroIn.data(), zeroOut.data());
+                }
+            }
             for (int c = 0; c < 2; ++c) {
                 std::fill(inFifo[c].begin(), inFifo[c].end(), 0.0f);
                 std::fill(outFifo[c].begin(), outFifo[c].end(), 0.0f);
                 fifoPos[c] = 0;
+                lastLim[c] = -1.0f;
             }
             status.store(1);
             return true;
@@ -243,7 +255,6 @@ public:
             return false;
         }
 
-        auto& api = getApi();
         if (!api.ensureLoaded(dllFile)) {
             status.store(0);
             return false;
@@ -251,7 +262,7 @@ public:
 
         const juce::String modelPath = modelFile.getFullPathName();
         for (int c = 0; c < numCh; ++c) {
-            states[c] = api.create(modelPath.toRawUTF8(), 12.0f, nullptr);
+            states[c] = api.create(modelPath.toRawUTF8(), 18.0f, nullptr);
             if (!states[c]) {
                 release();
                 status.store(0);
@@ -266,7 +277,7 @@ public:
             inFifo[c].assign(static_cast<size_t>(frameLen), 0.0f);
             outFifo[c].assign(static_cast<size_t>(frameLen), 0.0f);
             fifoPos[c] = 0;
-            lastLim[c] = 12.0f;
+            lastLim[c] = -1.0f;
         }
 
         preparedSr = sampleRate;
@@ -288,8 +299,8 @@ public:
         ++idx;
 
         if (idx >= frameLen) {
-            const float safeLim = std::clamp(attenLimDb, 1.0f, 45.0f);
-            if (api.setAttenLim && std::abs(safeLim - lastLim[ch]) > 0.25f) {
+            const float safeLim = std::clamp(attenLimDb, 1.0f, 65.0f);
+            if (api.setAttenLim && (lastLim[ch] < 0.0f || std::abs(safeLim - lastLim[ch]) > 0.25f)) {
                 api.setAttenLim(states[ch], safeLim);
                 lastLim[ch] = safeLim;
             }
@@ -366,18 +377,17 @@ private:
     void* states[2] = { nullptr, nullptr };
     std::vector<float> inFifo[2], outFifo[2];
     int fifoPos[2] = { 0, 0 };
-    float lastLim[2] = { 12.0f, 12.0f };
+    float lastLim[2] = { -1.0f, -1.0f };
 };
 
 // ============================================================================
-// ZERO-CLICK SMART ASSIST FFT LEARNER (Refined F0 HPF & 5-8.5kHz Sibilance)
+// ZERO-CLICK SMART ASSIST FFT LEARNER
 // ============================================================================
 class SmartSpectrumLearner {
 public:
     static constexpr int kN = 2048;
     static constexpr int kTargetFrames = 115;
 
-    // 0 = READY, 1 = SCANNING, 2 = LOCKED
     std::atomic<int> state{ 0 };
     std::atomic<int> progressPct{ 0 };
 
@@ -427,7 +437,7 @@ public:
             peak = std::max(peak, std::abs(v));
         }
         double rms = std::sqrt(sumSq / kN);
-        if (linToDb(rms) < -40.0) return;
+        if (linToDb(rms) < -36.0) return;
 
         if (state.load(std::memory_order_relaxed) == 0)
             state.store(1);
@@ -506,7 +516,6 @@ private:
         return (bestBin > 0) ? (bestBin * binHz) : fallbackHz;
     }
 
-    // Prefer the lowest significant vocal fundamental instead of 2nd-harmonic chest boom
     double findFundamentalFreq() const {
         const double binHz = sr / kN;
         int bLo = std::clamp(static_cast<int>(std::floor(85.0 / binHz)), 1, kN / 2 - 1);
@@ -562,7 +571,7 @@ private:
 } // namespace
 
 // ============================================================================
-// AUDIO PROCESSOR (VocalPrep v4.2)
+// AUDIO PROCESSOR (VocalPrep v4.3: Pre-AI Smart Auto-Level + Calibrated DFN3)
 // ============================================================================
 class VocalPrepProcessor : public juce::AudioProcessor {
 public:
@@ -660,8 +669,9 @@ public:
             newLatency = dryDelaySamples;
 
             for (int c = 0; c < 2; ++c) {
-                dryDelayBuf[c].fill(0.0);
-                dryDelayWrite[c] = 0;
+                rawDelayBuf[c].fill(0.0);
+                lvlDelayBuf[c].fill(0.0);
+                delayWrite[c] = 0;
             }
 
             learner.prepare(sr);
@@ -688,7 +698,8 @@ public:
             harshFreqSm.prepare(sr, 0.40, learner.harshHz.load());
             sibFreqSm.prepare(sr, 0.40, learner.sibHz.load());
 
-            inEnv.setTimes(sr, 0.04, 0.30);
+            inEnv.setTimes(sr, 0.04, 0.25);
+            speechPeakEnv.setTimes(sr, 0.005, 3.5);
             midEnv.setTimes(sr, 0.025, 0.14);
             lmEnv.setTimes(sr, 0.025, 0.14);
             umEnv.setTimes(sr, 0.025, 0.14);
@@ -730,7 +741,8 @@ public:
                 levelComp[c].reset();
                 limComp[c].reset();
             }
-            inEnv.reset(); midEnv.reset(); lmEnv.reset(); umEnv.reset();
+            inEnv.reset(); speechPeakEnv.reset();
+            midEnv.reset(); lmEnv.reset(); umEnv.reset();
             h1Env.reset(); h2Env.reset(); hiEnv.reset();
             dryRmsEnv.reset(); wetRmsEnv.reset();
             bpMid.reset(); bpLm.reset(); bpUm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
@@ -781,7 +793,7 @@ public:
         sibFreqSm.setTarget(learner.sibHz.load());
         const double dynRatioBoost = learner.dynBoost.load();
 
-        const double lvlAlpha   = 1.0 - std::exp(-1.0 / (0.55 * sr));
+        const double lvlAlpha   = 1.0 - std::exp(-1.0 / (0.45 * sr));
         const double mudAlpha   = 1.0 - std::exp(-1.0 / (0.12 * sr));
         const double harshAlpha = 1.0 - std::exp(-1.0 / (0.045 * sr));
         const double airAlpha   = 1.0 - std::exp(-1.0 / (0.80 * sr));
@@ -810,8 +822,8 @@ public:
             const double curSibHz   = sibFreqSm.next();
 
             const double hpfHz       = std::clamp(curHpfBase + isVo * 5.0, 72.0, 102.0);
-            const double gateThresh  = -53.0 + amount * (dfActive ? 7.0 : 11.0);
-            const double gateRatio   = 1.0 + amount * (dfActive ? 0.9 : (1.4 + isVo * 0.8));
+            const double gateThresh  = -50.0 + amount * 8.0;
+            const double gateRatio   = 1.0 + amount * (1.2 + isVo * 0.6);
             const double peakRatio   = 1.0 + amount * (3.3 + dynRatioBoost);
             const double peakThresh  = -13.0 - amount * 7.0;
             const double levelRatio  = 1.0 + amount * (1.8 + isVo * 0.8 + dynRatioBoost * 0.7);
@@ -825,41 +837,12 @@ public:
             if (rawPk >= 0.985) clipHoldSamples = static_cast<int>(sr * 1.6);
             else if (clipHoldSamples > 0) --clipHoldSamples;
 
-            // Delay dry signal to stay time-aligned with DeepFilterNet3 PDC
-            double dryAligned[2] = { rawIn[0], rawIn[1] };
-            if (dryDelaySamples > 0) {
-                for (int c = 0; c < numCh; ++c) {
-                    int w = dryDelayWrite[c];
-                    dryDelayBuf[c][static_cast<size_t>(w)] = rawIn[c];
-                    int rIdx = (w - dryDelaySamples + kMaxDryDelay) & (kMaxDryDelay - 1);
-                    dryAligned[c] = dryDelayBuf[c][static_cast<size_t>(rIdx)];
-                    dryDelayWrite[c] = (w + 1) & (kMaxDryDelay - 1);
-                }
-                if (numCh == 1) dryAligned[1] = dryAligned[0];
-            }
+            // Stage 1: Speech-Relative Pre-AI Auto-Leveler (ignores breaths & pauses)
+            const double inDb = linToDb(inEnv.process(rawPk));
+            const double speechPeakDb = linToDb(speechPeakEnv.process(rawPk));
+            const double voiceGateDb = std::clamp(speechPeakDb - 13.0, -42.0, -24.0);
 
-            // Stage 1: DeepFilterNet3 ONNX AI Denoise
-            const float attenLimDb = static_cast<float>(std::clamp(aiAmt * (24.0 + isVo * 21.0), 1.0, 45.0));
-            const double aiBlend   = std::clamp(aiAmt / 0.05, 0.0, 1.0);
-
-            double cleanIn[2] = { dryAligned[0], dryAligned[1] };
-            if (dfActive) {
-                for (int c = 0; c < numCh; ++c) {
-                    const double dfOut = static_cast<double>(
-                        dfEngine.processSample(c, static_cast<float>(rawIn[c]), attenLimDb));
-                    cleanIn[c] = dryAligned[c] * (1.0 - aiBlend) + dfOut * aiBlend;
-                }
-                if (numCh == 1) cleanIn[1] = cleanIn[0];
-            }
-
-            // Stage 2: Zero-Click Smart Learn FFT
-            const double monoClean = 0.5 * (cleanIn[0] + cleanIn[1]);
-            learner.pushSample(monoClean);
-
-            // Stage 3: Gated Auto-Leveler + Low Input Warning
-            const double inPk = std::max(std::abs(cleanIn[0]), std::abs(cleanIn[1]));
-            const double inDb = linToDb(inEnv.process(inPk));
-            if (inDb > -45.0) {
+            if (inDb > voiceGateDb) {
                 const double desired = std::clamp(-18.0 - inDb, -12.0, 20.0);
                 autoGainDb += lvlAlpha * (desired - autoGainDb);
                 if (autoGainDb > 10.0)
@@ -874,7 +857,51 @@ public:
             lastEffGainDb = effGainDb;
             const double gLin = dbToLin(effGainDb);
 
-            const double x[2] = { hpf[0].process(cleanIn[0] * gLin), hpf[1].process(cleanIn[1] * gLin) };
+            const double leveledIn[2] = {
+                std::clamp(rawIn[0] * gLin, -0.98, 0.98),
+                std::clamp(rawIn[1] * gLin, -0.98, 0.98)
+            };
+
+            // Delay raw & leveled signals to stay time-aligned with DeepFilterNet3 PDC
+            double dryAligned[2] = { rawIn[0], rawIn[1] };
+            double lvlAligned[2] = { leveledIn[0], leveledIn[1] };
+            if (dryDelaySamples > 0) {
+                for (int c = 0; c < numCh; ++c) {
+                    int w = delayWrite[c];
+                    rawDelayBuf[c][static_cast<size_t>(w)] = rawIn[c];
+                    lvlDelayBuf[c][static_cast<size_t>(w)] = leveledIn[c];
+                    int rIdx = (w - dryDelaySamples + kMaxDryDelay) & (kMaxDryDelay - 1);
+                    dryAligned[c] = rawDelayBuf[c][static_cast<size_t>(rIdx)];
+                    lvlAligned[c] = lvlDelayBuf[c][static_cast<size_t>(rIdx)];
+                    delayWrite[c] = (w + 1) & (kMaxDryDelay - 1);
+                }
+                if (numCh == 1) {
+                    dryAligned[1] = dryAligned[0];
+                    lvlAligned[1] = lvlAligned[0];
+                }
+            }
+
+            // Stage 2: DeepFilterNet3 ONNX AI Denoise (on leveled voice, perceptual atten curve)
+            const double maxAtten = 42.0 + isVo * 23.0;
+            const float attenLimDb = static_cast<float>(
+                std::clamp(std::pow(std::max(aiAmt, 0.001), 0.75) * maxAtten, 1.0, 65.0));
+            const double aiBlend = std::clamp(aiAmt / 0.05, 0.0, 1.0);
+
+            double cleanIn[2] = { lvlAligned[0], lvlAligned[1] };
+            if (dfActive) {
+                for (int c = 0; c < numCh; ++c) {
+                    const double dfOut = static_cast<double>(
+                        dfEngine.processSample(c, static_cast<float>(leveledIn[c]), attenLimDb));
+                    cleanIn[c] = lvlAligned[c] * (1.0 - aiBlend) + dfOut * aiBlend;
+                }
+                if (numCh == 1) cleanIn[1] = cleanIn[0];
+            }
+
+            // Stage 3: Zero-Click Smart Learn FFT (reads leveled & AI-cleaned voice)
+            const double monoClean = 0.5 * (cleanIn[0] + cleanIn[1]);
+            learner.pushSample(monoClean);
+
+            const double x[2] = { hpf[0].process(cleanIn[0]), hpf[1].process(cleanIn[1]) };
             const double m = 0.5 * (x[0] + x[1]);
 
             // Stage 4: Adaptive Spectral Analysis
@@ -1027,7 +1054,6 @@ public:
     std::atomic<float> meterMud{ 0.0f };
     std::atomic<float> meterHarsh{ 0.0f };
     std::atomic<float> meterTone{ 0.0f };
-    // 0 = OK, 1 = LOW INPUT, 2 = INPUT CLIP
     std::atomic<int> inputWarn{ 0 };
     std::atomic<int> currentPreset{ 0 };
 
@@ -1037,12 +1063,13 @@ private:
     juce::SpinLock dspLock;
     double sr = 48000.0;
     int dryDelaySamples = 0;
-    std::array<double, kMaxDryDelay> dryDelayBuf[2]{};
-    int dryDelayWrite[2] = { 0, 0 };
+    std::array<double, kMaxDryDelay> rawDelayBuf[2]{};
+    std::array<double, kMaxDryDelay> lvlDelayBuf[2]{};
+    int delayWrite[2] = { 0, 0 };
 
     ParamSmoother amountSm, aiCleanSm, warmthSm, outLinSm, isVoSm, powerSm, autoMakeupSm, ceilingLinSm, matchGainLinSm;
     ParamSmoother hpfFreqSm, mudFreqSm, harshFreqSm, sibFreqSm;
-    EnvFollower inEnv, midEnv, lmEnv, umEnv, h1Env, h2Env, hiEnv, dryRmsEnv, wetRmsEnv;
+    EnvFollower inEnv, speechPeakEnv, midEnv, lmEnv, umEnv, h1Env, h2Env, hiEnv, dryRmsEnv, wetRmsEnv;
     Biquad bpMid, bpLm, bpUm, bpH1, bpH2, bpHi;
     Biquad hpf[2], eqLm[2], eqUm[2], eqH1[2], eqH2[2], shelfAir[2], bpSib[2], bpBody[2];
     EnvFollower gateEnv[2], sibEnv[2], bodyEnv[2];
@@ -1057,7 +1084,7 @@ private:
 };
 
 // ============================================================================
-// CUSTOM ANTARES-STYLE DARK UI (v4.2: Segoe UI, Bipolar Output, Comp GR, No Target Mode)
+// CUSTOM ANTARES-STYLE DARK UI (v4.3)
 // ============================================================================
 class AntaresLookAndFeel : public juce::LookAndFeel_V4 {
 public:
@@ -1134,7 +1161,6 @@ public:
         g.setColour(juce::Colour(0xff232b38));
         g.strokePath(bgArc, juce::PathStrokeType(arcThick, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-        // Active arc: bipolar from 12-o'clock center for OUTPUT, unipolar from start for others
         bool drawArc = false;
         float a0 = startAngle, a1 = angle;
         if (isBipolar) {
@@ -1144,7 +1170,6 @@ public:
                 a1 = std::max(midAngle, angle);
                 drawArc = true;
             }
-            // Subtle center 0.0 dB marker at 12 o'clock
             g.setColour(juce::Colour(0xff64748b));
             g.fillEllipse(cx - 1.5f, cy - radius - 1.5f, 3.0f, 3.0f);
         } else if (sliderPos > 0.005f) {
@@ -1343,7 +1368,7 @@ private:
 };
 
 // ============================================================================
-// MAIN PLUGIN EDITOR (v4.2)
+// MAIN PLUGIN EDITOR (v4.3)
 // ============================================================================
 class VocalPrepEditor : public juce::AudioProcessorEditor, private juce::Timer {
 public:
@@ -1448,7 +1473,6 @@ public:
         g.setGradientFill(bg);
         g.fillRect(bounds);
 
-        // Header bar
         auto header = bounds.removeFromTop(52.0f);
         g.setColour(juce::Colour(0xff11161f));
         g.fillRect(header);
@@ -1463,9 +1487,8 @@ public:
 
         g.setColour(juce::Colour(0xff64748b));
         g.setFont(uiFont(11.5f, true));
-        g.drawText("v4.2", 136, 15, 36, 24, juce::Justification::centredLeft);
+        g.drawText("v4.3", 136, 15, 36, 24, juce::Justification::centredLeft);
 
-        // Left card (5 Meters + Input Warning + Smart Assist)
         juce::Rectangle<float> leftCard(18.0f, 66.0f, 376.0f, 346.0f);
         g.setColour(juce::Colour(0xff141a24));
         g.fillRoundedRectangle(leftCard, 12.0f);
@@ -1476,7 +1499,6 @@ public:
         g.setFont(uiFont(11.5f, true));
         g.drawText("ENGINE MONITOR", 34, 76, 125, 22, juce::Justification::centredLeft);
 
-        // Input Warning Badge (IN: OK / LOW INPUT / INPUT CLIP)
         const int warn = proc.inputWarn.load();
         if (warn == 2) {
             drawStatusPill(g, { 164.0f, 76.0f, 92.0f, 22.0f }, "INPUT CLIP", juce::Colour(0xfff43f5e), true);
@@ -1486,13 +1508,11 @@ public:
             drawStatusPill(g, { 164.0f, 76.0f, 92.0f, 22.0f }, "IN: OK", juce::Colour(0xff22c55e), false);
         }
 
-        // AI Engine Status Pill
         const int aiStat = proc.dfEngine.status.load();
         juce::String aiTxt = (aiStat == 1) ? "AI: DFN3 ONNX" : (aiStat == 2 ? "AI: NEED 48k" : "AI: FALLBACK");
         juce::Colour aiCol = (aiStat == 1) ? juce::Colour(0xffa78bfa) : juce::Colour(0xfff59e0b);
         drawStatusPill(g, { 262.0f, 76.0f, 116.0f, 22.0f }, aiTxt, aiCol, false);
 
-        // Smart Assist FFT Status Box (Clean ASCII '|' + Fitted Text)
         juce::Rectangle<float> learnBox(34.0f, 330.0f, 276.0f, 64.0f);
         g.setColour(juce::Colour(0xff0d1117));
         g.fillRoundedRectangle(learnBox, 8.0f);
@@ -1531,7 +1551,6 @@ public:
             }
         }
 
-        // Right card (Main Process Knob + AI Clean / Warmth / Output)
         juce::Rectangle<float> rightCard(408.0f, 66.0f, 254.0f, 346.0f);
         g.setColour(juce::Colour(0xff161d28));
         g.fillRoundedRectangle(rightCard, 12.0f);

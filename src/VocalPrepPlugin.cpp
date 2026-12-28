@@ -158,7 +158,7 @@ struct LinkedDeBreath {
             air[c].reset();
         }
         voiceEnv.setTimes(sr, 0.005, 0.065);
-        airEnv.setTimes(sr, 0.055, 0.005);
+        airEnv.setTimes(sr, 0.005, 0.055);
         reductionDb.setTimes(sr, 0.012, 0.095);
         voiceEnv.reset();
         airEnv.reset();

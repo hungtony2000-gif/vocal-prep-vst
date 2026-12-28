@@ -10,19 +10,30 @@
 namespace {
 struct Style {
     const char* name;
+    const char* space;
     int leftMs, rightMs;
-    float feedback, echoWet;
+    float feedback;
     int echoHP, echoLP, preMs;
     float decay, damping;
     int roomHP, roomLP;
-    float roomWet;
+    uint8_t reverb, echo;
 };
 
 constexpr Style styles[] {
-    { "Pop / Nhạc trẻ",  210, 235, .20f, .14f, 350, 3800, 25, 1.4f, .50f, 280, 7500, .18f },
-    { "Ballad / Bolero", 350, 380, .32f, .24f, 300, 3200, 35, 2.4f, .65f, 320, 6000, .26f },
-    { "Mộc / Acoustic",    0,   0,    0,    0,   0,    0, 15,  .8f, .45f, 250, 8000, .12f }
+    { "Pop / Nhạc trẻ",  "Plate", 210, 235, .22f, 350, 3800, 25, 1.4f, .50f, 280, 7500, 40, 32 },
+    { "Ballad / Bolero", "Hall",  350, 380, .34f, 300, 3200, 35, 2.4f, .65f, 320, 6000, 68, 58 },
+    // Acoustic starts silent on the echo bus. Manual echo uses short taps.
+    { "Mộc / Acoustic",  "Room",  210, 235, .22f, 350, 3800, 15,  .8f, .45f, 250, 8000, 22,  0 }
 };
+
+// Publish the full selection in one lock-free operation at the block boundary.
+struct Fx {
+    uint8_t style, reverb, echo, reserved = 0;
+    static constexpr Fx preset(int i) {
+        return {uint8_t(i), styles[i].reverb, styles[i].echo};
+    }
+};
+static_assert(std::atomic<Fx>::is_always_lock_free);
 
 struct WetFilter {
     Biquad hp, lp;
@@ -54,10 +65,8 @@ struct Space {
         };
         setup(pre, s.preMs);
         for (int c = 0; c < 2; ++c) {
-            if (s.echoWet > 0) {
-                setup(repeats[c], c == 0 ? s.leftMs : s.rightMs);
-                feedback[c].prepare(sr, s.echoHP, s.echoLP);
-            }
+            setup(repeats[c], c == 0 ? s.leftMs : s.rightMs);
+            feedback[c].prepare(sr, s.echoHP, s.echoLP);
             roomEQ[c].prepare(sr, s.roomHP, s.roomLP);
         }
         juce::Reverb::Parameters p;
@@ -81,13 +90,9 @@ struct Space {
         float tail[] {delayed, delayed};
         room.processStereo(tail, tail+1, 1);
         for (int c = 0; c < 2; ++c) {
-            float echo = 0;
-            if (profile->echoWet > 0) {
-                echo = repeats[c].popSample(0);
-                repeats[c].pushSample(0, dry + feedback[c].process(echo)*profile->feedback);
-            }
-            wet[c] += gain * (echo * profile->echoWet * echoScale
-                              + roomEQ[c].process(tail[c]) * profile->roomWet * roomScale);
+            const float echo = feedback[c].process(repeats[c].popSample(0));
+            repeats[c].pushSample(0, dry + echo*profile->feedback);
+            wet[c] += gain * (echo * echoScale + roomEQ[c].process(tail[c]) * roomScale);
         }
     }
 };
@@ -100,7 +105,7 @@ struct WetDucker {
     }
     float gain(float dry) {
         const double activity = std::clamp((envelope.process(dry) - .003)/.05, 0., 1.);
-        return float(dbToLin(-3.5 * activity));
+        return float(dbToLin(-2.75 * activity));
     }
 };
 
@@ -110,7 +115,7 @@ struct LiveVocal {
     LinkedComp peak, level;
     LinkedDeBreath breath;
     WarmSaturator sat;
-    ParamSmoother cut, brightness, warmth, amount;
+    ParamSmoother gateDepth, gateThreshold, cut, brightness, warmth, amount;
     unsigned counter = 0;
     double rate = 48000;
 
@@ -121,6 +126,8 @@ struct LiveVocal {
         mid.setBandpass(sr, 1000, .8);
         harsh.setBandpass(sr, 3000, 1.5);
         air.setBandpass(sr, 6800, .8);
+        gateDepth.prepare(sr, .015, 16);
+        gateThreshold.prepare(sr, .015, -50);
         gate.setTimes(sr, .001, .24);
         for (auto* env : { &body, &edge, &high }) env->setTimes(sr, .008, .085);
         peak.prepare(sr, .002, .065);
@@ -136,9 +143,9 @@ struct LiveVocal {
     // Both lanes carry the same mic until the stereo sends, so evaluate once.
     double process(double x) {
         x = hp.process(x);
-        const double below = -50 - linToDb(gate.process(x));
+        const double below = gateThreshold.next() - linToDb(gate.process(x));
         const double knee = std::max(0., below + 5);
-        x *= dbToLin(-std::min(16., below >= 5 ? below : knee*knee/20));
+        x *= dbToLin(-std::min(gateDepth.next(), below >= 5 ? below : knee*knee/20));
         const double bodyDb = linToDb(body.process(mid.process(x)));
         const double harshDb = linToDb(edge.process(harsh.process(x)));
         const double airDb = linToDb(high.process(air.process(x)));
@@ -159,16 +166,19 @@ struct LiveVocal {
 };
 
 struct KaraokeAudio final : juce::AudioIODeviceCallback {
-    std::atomic<int> input {0}, style {0};
+    // Only the parallel wet returns have delay lines.
+    static constexpr int getLatencySamples() noexcept { return 0; }
+    std::atomic<Fx> fx {Fx::preset(0)};
+    std::atomic<int> input {0}, gateMode {1};
     std::atomic<bool> mute {true}, bypass {false}, breath {true};
-    std::atomic<float> echo {1.f}, reverb {1.f}, tone {.55f}, warmth {.3f};
+    std::atomic<float> levelDb {0}, tone {.55f}, warmth {.3f};
     std::atomic<float> inputPeak {0}, outputPeak {0};
     std::atomic<bool> limited {false};
     std::atomic<unsigned> heartbeat {0};
     LiveVocal vocal;
     Space spaces[3];
     WetDucker ducker;
-    juce::SmoothedValue<float> echoMix, roomMix, monitor, processed;
+    juce::SmoothedValue<float> echoMix, roomMix, outputGain, monitor, processed;
     std::atomic<bool> deviceError {false};
     double limiter = 1, release = 0;
 
@@ -181,11 +191,13 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
         vocal.prepare(sr);
         deviceError = false;
         ducker.prepare(sr);
-        for (int i = 0; i < 3; ++i) spaces[i].prepare(sr, styles[i], style == i);
+        for (int i = 0; i < 3; ++i) spaces[i].prepare(sr, styles[i], fx.load().style == i);
         for (auto* s : { &echoMix, &roomMix, &monitor, &processed }) {
             s->reset(sr, s == &monitor ? .010 : .035);
             s->setCurrentAndTargetValue(0);
         }
+        outputGain.reset(sr, .025);
+        outputGain.setCurrentAndTargetValue(juce::Decibels::decibelsToGain(levelDb.load()));
         processed.setCurrentAndTargetValue(bypass ? 0.f : 1.f);
         limiter = 1;
         release = 1 - std::exp(-1 / (.075*sr));
@@ -195,11 +207,15 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
         float* const* outputs, int no, int count, const juce::AudioIODeviceCallbackContext&) override {
         juce::ScopedNoDenormals guard;
         ++heartbeat;
-        const int ch = input.load(), preset = style.load();
+        const int ch = input.load(), gate = gateMode.load();
+        const auto selection = fx.load();
         const auto* mic = ch >= 0 && ch < ni ? inputs[ch] : nullptr;
-        for (int i = 0; i < 3; ++i) spaces[i].weight.setTargetValue(i == preset ? 1.f : 0.f);
-        echoMix.setTargetValue(echo);
-        roomMix.setTargetValue(reverb);
+        for (int i = 0; i < 3; ++i) spaces[i].weight.setTargetValue(i == selection.style ? 1.f : 0.f);
+        echoMix.setTargetValue(.006f * selection.echo);
+        roomMix.setTargetValue(.008f * selection.reverb);
+        outputGain.setTargetValue(juce::Decibels::decibelsToGain(levelDb.load()));
+        vocal.gateDepth.setTarget(gate == 0 ? 0 : gate == 1 ? 16 : 30);
+        vocal.gateThreshold.setTarget(gate == 2 ? -42 : -50);
         monitor.setTargetValue(mute || deviceError || !mic ? 0.f : 1.f);
         processed.setTargetValue(bypass ? 0.f : 1.f);
         vocal.amount.setTarget(tone);
@@ -215,7 +231,7 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
             float wet[2] {}, pair[2];
             for (auto& space : spaces) space.addWet(dry, echoScale, roomScale, wet);
             const float duck = ducker.gain(dry);
-            const float active = processed.getNextValue(), gain = monitor.getNextValue();
+            const float active = processed.getNextValue(), gain = monitor.getNextValue() * outputGain.getNextValue();
             for (int c = 0; c < 2; ++c)
                 pair[c] = gain * ((1-active)*raw + active*(dry + duck*wet[c]));
 

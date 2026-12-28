@@ -7,9 +7,15 @@ Use headphones, select the microphone input, then click **MUTE** to start monito
 **Audio Setup** changes the device, channels, sample rate and buffer size. Settings are
 stored in `%APPDATA%\VocalPrepKaraoke\audio_settings.xml`. **Reconnect** rescans devices.
 
-Each preset resets **ECHO** and **REVERB** to 100% of its own wet levels. Adjust either
-from 0% to 150%. Acoustic has no echo even at 150%. The combined wet signal ducks by
-up to 3.5 dB under the voice. The app remembers the last preset and both macro levels.
+**REVERB** and **ECHO** set direct intensities from 0% to 100%. Selecting a preset
+recalls both values (Pop 40/32, Ballad 68/58, Acoustic 22/0). Raising Acoustic's echo
+adds short 210/235 ms repeats. Wet effects duck by up to 2.75 dB while singing.
+The app remembers the last preset and both intensities.
+
+**VOCAL LEVEL** adjusts both live and bypass output before limiting. Double-click
+to reset to 0 dB. **NOISE GATE** starts at SOFT. Choose TIGHT for more suppression
+or OFF for quiet sources. The I/O time sums the driver's input and output latency
+reports. The displayed buffer size is already accounted for by the driver.
 
 Closing the window or clicking **Minimize to Tray** keeps monitoring active. Click the
 tray icon to restore the window. Right-click it for controls or **Quit** to release

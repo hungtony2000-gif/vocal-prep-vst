@@ -64,7 +64,7 @@ if(WIN32)
         COPY_PLUGIN_AFTER_BUILD FALSE)
     target_sources(VocalPrepKaraoke PRIVATE src/Karaoke.cpp)
     target_link_libraries(VocalPrepKaraoke PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)
-    target_compile_options(VocalPrepKaraoke PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    target_compile_options(VocalPrepKaraoke PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
     target_compile_definitions(VocalPrepKaraoke PUBLIC
         VOCALPREP_KARAOKE_MODE=1 JUCE_ASIO=${karaoke_asio} JUCE_ASIO_USE_EXTERNAL_SDK=${karaoke_asio}
         JUCE_WASAPI=1 JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
@@ -77,6 +77,9 @@ if(WIN32)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
     add_executable(KaraokeTests EXCLUDE_FROM_ALL tests/KaraokeTests.cpp)
+    foreach(target VocalPrepKaraoke_Standalone KaraokeTests)
+        target_compile_options(${target} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    endforeach()
     target_include_directories(KaraokeTests PRIVATE src JUCE/modules)
     target_link_libraries(KaraokeTests PRIVATE VocalPrepKaraoke)
     set_target_properties(KaraokeTests PROPERTIES

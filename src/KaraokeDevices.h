@@ -30,15 +30,29 @@ int callbackIndex(BigInteger mask, int physical) {
 }
 
 void restoreFx(KaraokeAudio& audio, const XmlElement& xml) {
-    audio.style = jlimit(0, 2, xml.getIntAttribute("preset", 0));
-    audio.echo = .01f*jlimit(0, 150, xml.getIntAttribute("echoPercent", 100));
-    audio.reverb = .01f*jlimit(0, 150, xml.getIntAttribute("reverbPercent", 100));
+    auto fx = Fx::preset(jlimit(0, 2, xml.getIntAttribute("preset", 0)));
+    auto intensity = [&](const char* key, int base) {
+        const bool direct = xml.getBoolAttribute("directIntensity");
+        const int value = xml.getIntAttribute(key, direct ? base : 100);
+        return uint8_t(direct ? jlimit(0, 100, value)
+                              : jmin(100, roundToInt(base * jlimit(0, 150, value) * .01)));
+    };
+    fx.echo = intensity("echoPercent", fx.echo);
+    fx.reverb = intensity("reverbPercent", fx.reverb);
+    audio.fx = fx;
 }
 
 void storeFx(const KaraokeAudio& audio, XmlElement& xml) {
-    xml.setAttribute("preset", audio.style.load());
-    xml.setAttribute("echoPercent", roundToInt(audio.echo.load()*100));
-    xml.setAttribute("reverbPercent", roundToInt(audio.reverb.load()*100));
+    const auto fx = audio.fx.load();
+    xml.setAttribute("directIntensity", true);
+    xml.setAttribute("preset", int(fx.style));
+    xml.setAttribute("echoPercent", int(fx.echo));
+    xml.setAttribute("reverbPercent", int(fx.reverb));
+}
+
+String latencyText(double rate, int inputSamples, int outputSamples) {
+    if (rate <= 0 || inputSamples <= 0 || outputSamples <= 0) return "I/O unavailable";
+    return String(1000. * (inputSamples + outputSamples) / rate, 1) + " ms I/O";
 }
 
 class KaraokeHolder final : private ChangeListener, private Timer {
@@ -209,7 +223,7 @@ private:
         const auto names = d->getInputChannelNames();
         const auto mask = d->getActiveInputChannels();
         for (int i = 0; i < names.size(); ++i) {
-            channels.add("In " + String(i+1) + "  ·  " + names[i]);
+            channels.add("In " + String(i+1) + String::fromUTF8("  •  ") + names[i]);
         }
         choose(isPositiveAndBelow(selected, names.size()) && mask[selected] ? selected : mask.findNextSetBit(0));
     }

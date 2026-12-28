@@ -14,10 +14,11 @@ class Console final : public Component, private Timer {
     KaraokeHolder host;
     KaraokeAudio& audio = host.audio;
     ComboBox inputs;
-    TextButton driver {"Driver Panel"}, reconnect {"Reconnect"}, setup {"⚙  Audio Setup"};
+    TextButton driver {"Driver Panel"}, reconnect {"Reconnect"}, setup {"Audio Setup"};
     TextButton mute {"MUTE"}, bypass {"BYPASS"}, breath {"DE-BREATH"}, preset[3];
     TextButton hide {"Minimize to Tray"};
-    Slider room, echo, tone, warmth;
+    Slider room, echo, tone, warmth, level;
+    TextButton gate[3];
     Component::SafePointer<DialogWindow> dialog;
     StringArray names;
     String status;
@@ -29,7 +30,7 @@ public:
     void deviceChanged() { host.deviceChanged(); }
     bool muted() const { return audio.mute; }
     bool bypassed() const { return audio.bypass; }
-    int currentStyle() const { return audio.style; }
+    int currentStyle() const { return audio.fx.load().style; }
     String tooltip() const {
         String text = "VocalPrep Karaoke - ";
         if (!host.running()) return text + "Disconnected" + (muted() ? " [MUTED]" : "");
@@ -88,39 +89,61 @@ public:
         toggle(mute, audio.mute);
         toggle(bypass, audio.bypass);
         toggle(breath, audio.breath);
-        auto knob = [this](Slider& s, std::atomic<float>& value, int max, Colour colour) {
+        auto knob = [this](Slider& s, double value, Colour colour) {
             addAndMakeVisible(s);
             s.setSliderStyle(Slider::RotaryHorizontalVerticalDrag);
-            s.setRange(0, max, 1);
-            s.setTextBoxStyle(Slider::TextBoxBelow, false, 70, 23);
-            s.setTextValueSuffix(" %");
+            const bool db = &s == &level;
+            s.setRange(db ? -12 : 0, db ? 12 : 100, db ? .1 : 1.);
+            s.setTextBoxStyle(Slider::TextBoxBelow, false, 80, 23);
+            s.setTextValueSuffix(db ? " dB" : " %");
             s.setColour(Slider::rotarySliderFillColourId, colour);
             s.setColour(Slider::rotarySliderOutlineColourId, Colour(0xff323f54));
             s.setColour(Slider::textBoxOutlineColourId, Colours::transparentBlack);
-            s.setValue(value.load()*100, dontSendNotification);
-            s.onValueChange = [this, &s, &value] {
-                value = float(s.getValue()*.01);
-                if (&s == &room || &s == &echo) host.persist();
-            };
+            s.setValue(value, dontSendNotification);
         };
-        knob(room, audio.reverb, 150, accent);
-        knob(echo, audio.echo, 150, Colour(0xff99a5ff));
-        knob(tone, audio.tone, 100, accent);
-        knob(warmth, audio.warmth, 100, warning);
+        const auto fx = audio.fx.load();
+        knob(room, fx.reverb, accent);
+        knob(echo, fx.echo, Colour(0xff99a5ff));
+        knob(tone, audio.tone.load()*100, accent);
+        knob(warmth, audio.warmth.load()*100, warning);
+        knob(level, audio.levelDb.load(), accent);
+        level.setDoubleClickReturnValue(true, 0.);
+        level.onValueChange = [this] { audio.levelDb = float(level.getValue()); };
+        tone.onValueChange = [this] { audio.tone = float(tone.getValue()*.01); };
+        warmth.onValueChange = [this] { audio.warmth = float(warmth.getValue()*.01); };
+        room.onValueChange = echo.onValueChange = [this] {
+            auto next = audio.fx.load();
+            next.echo = uint8_t(echo.getValue());
+            next.reverb = uint8_t(room.getValue());
+            audio.fx = next;
+            repaint();
+            host.persist();
+        };
+        const char* modes[] {"OFF", "SOFT", "TIGHT"};
         for (int i = 0; i < 3; ++i) {
+            addAndMakeVisible(gate[i]);
+            gate[i].setButtonText(modes[i]);
+            gate[i].setColour(TextButton::buttonColourId, Colour(0xff283247));
+            gate[i].setColour(TextButton::buttonOnColourId, accent);
+            gate[i].setColour(TextButton::textColourOnId, background);
+            gate[i].setToggleState(audio.gateMode == i, dontSendNotification);
+            gate[i].onClick = [this, i] {
+                audio.gateMode = i;
+                for (int j = 0; j < 3; ++j) gate[j].setToggleState(i == j, dontSendNotification);
+            };
             preset[i].setButtonText(String::fromUTF8(styles[i].name));
             preset[i].setToggleState(currentStyle() == i, dontSendNotification);
             preset[i].onClick = [this, i] {
-                audio.style = i;
-                audio.reverb = 1.f;
-                audio.echo = 1.f;
-                room.setValue(100, dontSendNotification);
-                echo.setValue(100, dontSendNotification);
+                const auto next = Fx::preset(i);
+                audio.fx = next;
+                room.setValue(next.reverb, dontSendNotification);
+                echo.setValue(next.echo, dontSendNotification);
+                repaint();
                 host.persist();
                 for (int j = 0; j < 3; ++j) preset[j].setToggleState(i == j, dontSendNotification);
             };
         }
-        setSize(900, 552);
+        setSize(900, 562);
         timerCallback();
         startTimerHz(25);
     }
@@ -138,11 +161,13 @@ public:
         mute.setBounds(669, 74, 92, 34);
         bypass.setBounds(771, 74, 105, 34);
         for (int i = 0; i < 3; ++i) preset[i].setBounds(24+i*288, 133, 276, 40);
-        room.setBounds(64, 233, 180, 198);
-        echo.setBounds(326, 233, 180, 198);
-        tone.setBounds(591, 250, 116, 125);
-        warmth.setBounds(732, 250, 116, 125);
-        breath.setBounds(627, 391, 184, 34);
+        room.setBounds(64, 231, 180, 180);
+        echo.setBounds(326, 231, 180, 180);
+        tone.setBounds(570, 233, 96, 112);
+        warmth.setBounds(671, 233, 96, 112);
+        level.setBounds(772, 233, 96, 112);
+        for (int i = 0; i < 3; ++i) gate[i].setBounds(674 + i*61, 356, 56, 30);
+        breath.setBounds(580, 399, 278, 34);
     }
     void paint(Graphics& g) override {
         g.fillAll(background);
@@ -155,8 +180,8 @@ public:
         label("VocalPrep", 24, 14, 110, 23, Colours::white, Justification::centredLeft);
         label("KARAOKE", 133, 15, 80, 14, accent);
         g.setColour(led);
-        g.fillEllipse(258, 23, 10, 10);
-        label(status, 278, 16, 442, 15, led, Justification::centredLeft);
+        g.fillEllipse(224, 23, 10, 10);
+        label(status, 242, 16, 481, 14, led, Justification::centredLeft);
         label("INPUT CHANNEL", 24, 47, 180, 12, dim, Justification::centredLeft);
         if (host.saveFailed) label("Unable to save audio settings", 340, 47, 270, 13, warning);
         g.setColour(panel);
@@ -164,8 +189,19 @@ public:
         g.fillRoundedRectangle(562, 192, 314, 260, 14);
         label("REVERB", 64, 207, 180, 16, Colours::white);
         label("ECHO", 326, 207, 180, 16, Colours::white);
-        label("AUTO TONE", 591, 218, 116, 14, dim);
-        label("WARMTH", 732, 218, 116, 14, dim);
+        const auto fx = audio.fx.load();
+        const auto& profile = styles[fx.style];
+        const auto separator = String::fromUTF8("  •  ");
+        label(String(profile.space) + " " + String(profile.decay, 1) + "s" + separator
+              + "Pre-delay " + String(profile.preMs) + "ms" + separator + "Echo "
+              + (fx.echo ? String(profile.leftMs) + "/" + String(profile.rightMs) + "ms" : String("OFF")),
+              34, 417, 504, 14, dim);
+        label("AUTO TONE", 570, 207, 96, 13, dim);
+        label("WARMTH", 671, 207, 96, 13, dim);
+        label("VOCAL LEVEL", 772, 207, 96, 13, Colours::white);
+        label("NOISE GATE", 580, 359, 86, 13, dim);
+        label("Ctrl+Alt+M: Mute" + separator + "Ctrl+Alt+B: Bypass" + separator
+              + "Ctrl+Alt+1/2/3: Preset", 24, 530, 852, 13, dim);
         for (int i = 0; i < 2; ++i) {
             int y = 477 + 32*i;
             label(i ? "OUTPUT" : "INPUT", 24, y-7, 72, 13, dim, Justification::centredLeft);
@@ -196,14 +232,14 @@ private:
             led = native ? accent : warning;
             const double rate = d->getCurrentSampleRate();
             const int size = d->getCurrentBufferSizeSamples();
-            const int samples = d->getInputLatencyInSamples() + d->getOutputLatencyInSamples();
-            status = String(host.asio() ? "ASIO  •  " : "Shared fallback  •  ") + d->getName()
-                + "  •  " + String(rate/1000, 1) + " kHz  •  " + String(size) + " smp (~"
-                + String(1000.*(samples > 0 ? samples : 2*size)/rate, 1) + " ms)";
+            const auto sep = String::fromUTF8(" • ");
+            status = String(host.asio() ? "ASIO" : "Shared fallback") + sep + d->getName()
+                + sep + String(rate/1000, 1) + " kHz" + sep + String(size) + " smp" + sep
+                + latencyText(rate, d->getInputLatencyInSamples(), d->getOutputLatencyInSamples());
         }
         if (audio.mute) {
             led = red;
-            status = "MUTED  •  " + status;
+            status = String::fromUTF8("MUTED • ") + status;
         }
         const float current[] { audio.inputPeak.exchange(0), audio.outputPeak.exchange(0) };
         const bool over[] { current[0] >= 1, audio.limited.exchange(false) };

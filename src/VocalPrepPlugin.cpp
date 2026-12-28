@@ -28,6 +28,7 @@ struct PresetData {
     float warmth = 30.0f;
     float output = 0.0f;
     bool isUser = false;
+    bool deBreath = true;
 };
 
 struct ParamSmoother {
@@ -141,6 +142,45 @@ struct EnvFollower {
         double c = (a > env) ? att : rel;
         env += c * (a - env);
         return env;
+    }
+};
+
+struct LinkedDeBreath {
+    Biquad voice[2], air[2];
+    EnvFollower voiceEnv, airEnv, reductionDb;
+    ParamSmoother mix;
+
+    void prepare(double sr, double enabled) {
+        for (int c = 0; c < 2; ++c) {
+            voice[c].setBandpass(sr, 280.0, 0.65);
+            air[c].setBandpass(sr, 4800.0, 0.60);
+            voice[c].reset();
+            air[c].reset();
+        }
+        voiceEnv.setTimes(sr, 0.005, 0.065);
+        airEnv.setTimes(sr, 0.055, 0.005);
+        reductionDb.setTimes(sr, 0.012, 0.095);
+        voiceEnv.reset();
+        airEnv.reset();
+        reductionDb.reset();
+        mix.prepare(sr, 0.025, enabled);
+    }
+
+    void process(double* x, int numCh) {
+        // Track both bands even in bypass so switching on uses current levels.
+        double voicePeak = 0.0, airPeak = 0.0;
+        for (int c = 0; c < numCh; ++c) {
+            voicePeak = std::max(voicePeak, std::abs(voice[c].process(x[c])));
+            airPeak = std::max(airPeak, std::abs(air[c].process(x[c])));
+        }
+        const double voiceDb = linToDb(voiceEnv.process(voicePeak));
+        const double airDb = linToDb(airEnv.process(airPeak));
+        const double excessDb = airDb - voiceDb + 4.0;
+        const bool breath = airDb >= -52.0 && airDb <= -14.0 && voiceDb < -26.0 && excessDb > 0.0;
+        const double cutDb = reductionDb.process(breath ? std::min(10.0, excessDb) : 0.0);
+        const double gain = dbToLin(-cutDb * mix.next());
+        for (int c = 0; c < numCh; ++c)
+            x[c] *= gain;
     }
 };
 
@@ -602,7 +642,7 @@ private:
 } // namespace
 
 // ============================================================================
-// AUDIO PROCESSOR (VocalPrep v4.4 Final: Full 5 DSP Upgrades + User Presets)
+// AUDIO PROCESSOR (VocalPrep v4.5 Final: Full 5 DSP Upgrades + User Presets)
 // ============================================================================
 class VocalPrepProcessor : public juce::AudioProcessor {
 public:
@@ -634,6 +674,8 @@ public:
             juce::ParameterID{ "active", 1 }, "Power", true));
         p.push_back(std::make_unique<juce::AudioParameterBool>(
             juce::ParameterID{ "match", 1 }, "Level Match Bypass", true));
+        p.push_back(std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{ "deBreath", 1 }, "De-Breath", true));
         return { p.begin(), p.end() };
     }
 
@@ -689,6 +731,7 @@ public:
                     pd.aiClean   = static_cast<float>(xml->getDoubleAttribute("aiClean", 25.0));
                     pd.warmth    = static_cast<float>(xml->getDoubleAttribute("warmth", 30.0));
                     pd.output    = static_cast<float>(xml->getDoubleAttribute("output", 0.0));
+                    pd.deBreath  = xml->getBoolAttribute("deBreath", true);
                     pd.isUser    = true;
                     presets.push_back(pd);
                 }
@@ -703,6 +746,7 @@ public:
         juce::XmlElement xml("VocalPrepUserPreset");
         xml.setAttribute("name", cleanName);
         xml.setAttribute("voiceover", apvts.getRawParameterValue("mode")->load() > 0.5f);
+        xml.setAttribute("deBreath", apvts.getRawParameterValue("deBreath")->load() > 0.5f);
         xml.setAttribute("amount", static_cast<double>(apvts.getRawParameterValue("amount")->load()));
         xml.setAttribute("aiClean", static_cast<double>(apvts.getRawParameterValue("aiClean")->load()));
         xml.setAttribute("warmth", static_cast<double>(apvts.getRawParameterValue("warmth")->load()));
@@ -738,6 +782,7 @@ public:
         };
 
         setParam("mode",    preset.voiceover ? 1.0f : 0.0f);
+        setParam("deBreath", preset.deBreath ? 1.0f : 0.0f);
         setParam("amount",  preset.amount);
         setParam("aiClean", preset.aiClean);
         setParam("warmth",  preset.warmth);
@@ -816,6 +861,7 @@ public:
             tailFastEnv.setTimes(sr, 0.004, 0.045);
             tailSlowEnv.setTimes(sr, 0.025, 0.220);
 
+            deBreath.prepare(sr, apvts.getRawParameterValue("deBreath")->load());
             peakComp.prepare(sr, 0.003, 0.045);
             levelComp.prepare(sr, 0.018, 0.140);
             limComp.prepare(sr, 0.0005, 0.080);
@@ -886,6 +932,7 @@ public:
         const double targetOut  = (double)apvts.getRawParameterValue("output")->load();
         const double targetVo   = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
 
+        deBreath.mix.setTarget(apvts.getRawParameterValue("deBreath")->load());
         powerSm.setTarget(targetActive ? 1.0 : 0.0);
         amountSm.setTarget(targetAmt);
         aiCleanSm.setTarget(targetAi);
@@ -1120,6 +1167,8 @@ public:
             for (int c = 0; c < numCh; ++c)
                 x[c] -= sibBand[c] * sibSubFactor;
 
+            deBreath.process(x, numCh);
+
             // Stereo-Linked 2-Stage Compression
             const double prePeakPk = (numCh > 1) ? std::max(std::abs(x[0]), std::abs(x[1])) : std::abs(x[0]);
             const double peakG = peakComp.computeGainLin(prePeakPk, peakThresh, peakRatio);
@@ -1241,6 +1290,7 @@ private:
     ParamSmoother hpfFreqSm, mudFreqSm, harshFreqSm, sibFreqSm;
     EnvFollower inEnv, speechPeakEnv, midEnv, lmEnv, umEnv, h1Env, h2Env, hiEnv, dryRmsEnv, wetRmsEnv;
     EnvFollower gateEnv, plosiveEnv, plosiveBodyEnv, sibEnv, bodyEnv, tailFastEnv, tailSlowEnv;
+    LinkedDeBreath deBreath;
     LinkedComp peakComp, levelComp, limComp;
     Biquad bpMid, bpLm, bpUm, bpH1, bpH2, bpHi;
     Biquad hpf1[2], hpf2[2], lpPlosive[2], eqLm[2], eqUm[2], eqH1[2], eqH2[2], shelfAir[2], bpSib[2], bpBody[2];
@@ -1254,7 +1304,7 @@ private:
 };
 
 // ============================================================================
-// CUSTOM ANTARES-STYLE DARK UI (v4.4: Slim IN/OUT Meters + User Preset Save)
+// CUSTOM ANTARES-STYLE DARK UI (v4.5: Slim IN/OUT Meters + User Preset Save)
 // ============================================================================
 class AntaresLookAndFeel : public juce::LookAndFeel_V4 {
 public:
@@ -1521,20 +1571,21 @@ private:
     juce::Colour accentCol;
 };
 
-class MatchPillToggle : public juce::Component {
+class PillToggle : public juce::Component {
 public:
-    explicit MatchPillToggle(juce::RangedAudioParameter* p) : param(p) {}
+    explicit PillToggle(juce::RangedAudioParameter* p, juce::String text, juce::Colour colour)
+        : param(p), label(text), accent(colour) {}
 
     void paint(juce::Graphics& g) override {
         const bool on = param && param->getValue() > 0.5f;
         auto r = getLocalBounds().toFloat().reduced(0.5f);
-        g.setColour(on ? juce::Colour(0xff38bdf8).withAlpha(0.18f) : juce::Colour(0xff0d1117));
+        g.setColour(on ? accent.withAlpha(0.18f) : juce::Colour(0xff0d1117));
         g.fillRoundedRectangle(r, 6.0f);
-        g.setColour(on ? juce::Colour(0xff38bdf8).withAlpha(0.85f) : juce::Colour(0xff273345));
+        g.setColour(on ? accent.withAlpha(0.85f) : juce::Colour(0xff273345));
         g.drawRoundedRectangle(r, 6.0f, 1.0f);
-        g.setColour(on ? juce::Colour(0xfff8fafc) : juce::Colour(0xff64748b));
+        g.setColour(on ? accent : juce::Colour(0xff64748b));
         g.setFont(uiFont(11.5f, true));
-        g.drawText("MATCH", r, juce::Justification::centred);
+        g.drawText(label, r, juce::Justification::centred);
     }
 
     void mouseDown(const juce::MouseEvent&) override {
@@ -1548,6 +1599,14 @@ public:
 
 private:
     juce::RangedAudioParameter* param;
+    const juce::String label;
+    const juce::Colour accent;
+};
+
+class BreathPillToggle final : public PillToggle {
+public:
+    explicit BreathPillToggle(juce::RangedAudioParameter* p)
+        : PillToggle(p, "BREATH", juce::Colour(0xff00e5c8)) {}
 };
 
 class PowerGlowButton : public juce::Component {
@@ -1587,7 +1646,7 @@ private:
 };
 
 // ============================================================================
-// MAIN PLUGIN EDITOR (v4.4)
+// MAIN PLUGIN EDITOR (v4.5)
 // ============================================================================
 class VocalPrepEditor : public juce::AudioProcessorEditor, private juce::Timer {
 public:
@@ -1605,7 +1664,8 @@ public:
           mudMeter("ANTI-MUD",         0.0f,  6.0f, GlowMeter::Mode::Unipolar,      juce::Colour(0xff00e5c8)),
           harshMeter("DE-HARSH 2-4K",  0.0f,  4.5f, GlowMeter::Mode::Unipolar,      juce::Colour(0xfff59e0b)),
           toneMeter("AUTO-TONE",      -2.0f,  4.0f, GlowMeter::Mode::Bipolar,       juce::Colour(0xff2dd4bf)),
-          matchToggle(p.apvts.getParameter("match")),
+          breathToggle(p.apvts.getParameter("deBreath")),
+          matchToggle(p.apvts.getParameter("match"), "MATCH", juce::Colour(0xff38bdf8)),
           powerBtn(p.apvts.getParameter("active")) {
         setSize(724, 430);
 
@@ -1692,6 +1752,7 @@ public:
         addAndMakeVisible(mudMeter);
         addAndMakeVisible(harshMeter);
         addAndMakeVisible(toneMeter);
+        addAndMakeVisible(breathToggle);
         addAndMakeVisible(matchToggle);
         addAndMakeVisible(powerBtn);
 
@@ -1734,7 +1795,7 @@ public:
 
         g.setColour(juce::Colour(0xff64748b));
         g.setFont(uiFont(11.5f, true));
-        g.drawText("v4.4", 136, 15, 36, 24, juce::Justification::centredLeft);
+        g.drawText("v4.5", 136, 15, 36, 24, juce::Justification::centredLeft);
 
         // Left card
         juce::Rectangle<float> leftCard(40.0f, 66.0f, 376.0f, 346.0f);
@@ -1831,11 +1892,12 @@ public:
 
     void resized() override {
         prevBtn.setBounds(182, 12, 26, 28);
-        presetBox.setBounds(212, 12, 294, 28);
-        nameEditor.setBounds(212, 12, 294, 28);
-        nextBtn.setBounds(510, 12, 26, 28);
-        saveBtn.setBounds(542, 12, 48, 28);
-        matchToggle.setBounds(602, 12, 60, 28);
+        presetBox.setBounds(216, 12, 224, 28);
+        nameEditor.setBounds(216, 12, 224, 28);
+        nextBtn.setBounds(448, 12, 26, 28);
+        saveBtn.setBounds(482, 12, 48, 28);
+        breathToggle.setBounds(538, 12, 62, 28);
+        matchToggle.setBounds(608, 12, 60, 28);
         powerBtn.setBounds(getWidth() - 48, 10, 32, 32);
 
         inMeter.setBounds(10, 66, 24, 346);
@@ -1903,6 +1965,7 @@ private:
         if (!nameEditor.isVisible() && presetBox.getSelectedId() != activePresetId)
             presetBox.setSelectedId(activePresetId, juce::dontSendNotification);
 
+        breathToggle.repaint();
         matchToggle.repaint();
         powerBtn.repaint();
         repaint(40, 66, 644, 346);
@@ -1917,7 +1980,8 @@ private:
     juce::Slider amountKnob, aiCleanKnob, warmthKnob, outputKnob;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> amountAtt, aiCleanAtt, warmthAtt, outputAtt;
     GlowMeter levelMeter, compGrMeter, mudMeter, harshMeter, toneMeter;
-    MatchPillToggle matchToggle;
+    BreathPillToggle breathToggle;
+    PillToggle matchToggle;
     PowerGlowButton powerBtn;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VocalPrepEditor)

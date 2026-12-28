@@ -1,6 +1,14 @@
 @echo off
 setlocal
-set "VP_SCRIPT=%~f0"
+fsutil dirty query %systemdrive% >nul 2>&1
+if errorlevel 1 (
+    echo Vui long bam chuot phai vao file va chon Run as administrator
+    pause
+    exit /b 1
+)
+
+rem Read the embedded PowerShell section as text only.
+set "VP_SCRIPT=%~dpnx0"
 powershell.exe -NoProfile -Command "$code = (Get-Content -Raw -LiteralPath $env:VP_SCRIPT) -split '(?m)^# POWERSHELL\r?$', 2; & ([scriptblock]::Create($code[1]))"
 set "result=%errorlevel%"
 if not "%result%"=="0" echo Cap nhat that bai.
@@ -9,12 +17,6 @@ exit /b %result%
 
 # POWERSHELL
 $ErrorActionPreference = 'Stop'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole('Administrator')) {
-    $process = Start-Process -FilePath $env:VP_SCRIPT -Verb RunAs -Wait -PassThru
-    exit $process.ExitCode
-}
-
 function Assert-CubaseClosed {
     if (Get-Process -Name 'Cubase*' -ErrorAction SilentlyContinue) {
         throw 'Cubase dang chay. Hay dong Cubase va thu lai.'

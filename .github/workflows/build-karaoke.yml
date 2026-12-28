@@ -1,0 +1,96 @@
+name: Build VocalPrep Karaoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - CMakeLists.txt
+      - src/**
+      - tests/**
+      - third_party/asiosdk/**
+      - .github/workflows/build-karaoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: juce-framework/JUCE
+          ref: 2c30378c68f3a28774cb91b27bd2321992767d96
+          path: JUCE
+
+      - name: Locate Steinberg ASIO headers
+        shell: pwsh
+        env:
+          SDK_URL: ${{ secrets.ASIO_SDK_URL }}
+        run: |
+          $root = 'third_party/asiosdk'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $existing = Get-ChildItem $root -File -Filter iasiodrv.h -Recurse | Select-Object -First 1
+          if (!$existing -and $env:SDK_URL) {
+            $archive = Join-Path $env:RUNNER_TEMP 'asio.zip'
+            Invoke-WebRequest -Uri $env:SDK_URL -OutFile $archive
+            Expand-Archive -LiteralPath $archive -DestinationPath $root -Force
+          } elseif (!$existing) {
+            # The pinned JUCE checkout includes the Steinberg headers used for local verification.
+            $bundled = 'JUCE/modules/juce_audio_devices/native/asio'
+            if (Test-Path "$bundled/iasiodrv.h") {
+              Copy-Item -LiteralPath $bundled -Destination "$root/common" -Recurse
+            }
+          }
+
+      - name: Resolve nested ASIO SDK directory
+        shell: pwsh
+        run: |
+          $header = Get-ChildItem third_party/asiosdk -Recurse -File -Filter iasiodrv.h |
+            Select-Object -First 1
+          if (!$header) {
+            throw 'Missing iasiodrv.h under third_party/asiosdk. Supply Steinberg SDK headers or configure the ASIO_SDK_URL secret with a ZIP URL.'
+          }
+          $dir = $header.DirectoryName.Replace('\', '/')
+          "ASIO_SDK_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - run: cmake -S . -B build -A x64 -DREQUIRE_ASIO=ON -DASIO_SDK_DIR="${{ env.ASIO_SDK_DIR }}"
+      - run: cmake --build build --config Release --target VocalPrepKaraoke VocalPrepKaraoke_Standalone KaraokeTests --parallel 4
+      - name: Test audio callback and verify executable
+        shell: pwsh
+        run: |
+          & ./build/Release/KaraokeTests.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path build/VocalPrepKaraoke_artefacts/Release/Standalone/VocalPrepKaraoke.exe -PathType Leaf)) {
+            throw 'VocalPrepKaraoke.exe was not built'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VocalPrepKaraoke
+          path: build/VocalPrepKaraoke_artefacts/Release/Standalone/VocalPrepKaraoke.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: VocalPrepKaraoke
+      - name: Attach standalone to version release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE) {
+            gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          gh release upload $env:GITHUB_REF_NAME VocalPrepKaraoke.exe --clobber --repo $env:GITHUB_REPOSITORY

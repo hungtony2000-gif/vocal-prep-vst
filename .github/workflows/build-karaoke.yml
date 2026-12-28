@@ -54,6 +54,12 @@ jobs:
           if (!$header) {
             throw 'Missing iasiodrv.h under third_party/asiosdk. Supply Steinberg SDK headers or configure the ASIO_SDK_URL secret with a ZIP URL.'
           }
+          # The pinned JUCE ASIO backend passes long* to IASIO. Newer SDKs use
+          # ASIOInt32* (int* on MSVC), which cannot accept those arguments.
+          if (Select-String -LiteralPath $header.FullName -Pattern 'ASIOInt32' -Quiet) {
+            Write-Host 'Using the matching Steinberg ASIO headers from pinned JUCE (MSVC long* API).'
+            $header = Get-Item -LiteralPath 'JUCE/modules/juce_audio_devices/native/asio/iasiodrv.h' -ErrorAction Stop
+          }
           $dir = $header.DirectoryName.Replace('\', '/')
           "ASIO_SDK_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 

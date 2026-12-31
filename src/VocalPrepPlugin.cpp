@@ -31,7 +31,7 @@ struct PresetData {
 // ============================================================================
 // DEEPFILTERNET 3 ONNX RUNTIME ENGINE
 // ============================================================================
-class DeepFilterEngine {
+class DeepFilterEngine : private juce::Thread {
 public:
     using FnCreate       = void* (*)(const char*, float, const char*);
     using FnGetFrameLen  = size_t (*)(void*);
@@ -41,19 +41,23 @@ public:
 
     std::atomic<int> status{ 0 };
 
+    DeepFilterEngine() : Thread("VocalPrep DF inference") {}
     ~DeepFilterEngine() { release(); }
 
     void release() {
+        stopThread(-1);
+        ready=false;
+        clearBuffers();
+        submitted=completed=read=0;
+        status.store(0);
         auto& api = getApi();
         for (int c = 0; c < 2; ++c) {
             if (states[c] && api.freeState) api.freeState(states[c]);
             states[c] = nullptr;
         }
-        ready = false;
-        preparedSr = 0.0;
     }
 
-    bool prepare(int channels, double sampleRate) {
+    bool prepare(int channels, double sampleRate, int blockSize) {
         const int targetCh = std::clamp(channels, 1, 2);
 
         if (std::abs(sampleRate - 48000.0) > 100.0) {
@@ -64,8 +68,7 @@ public:
 
         auto& api = getApi();
 
-        // Recreate recurrent model state only on the host preparation thread.
-        clearBuffers();
+        // Join the old worker before changing its model or channel layout.
         release();
         numCh = targetCh;
 
@@ -80,7 +83,7 @@ public:
             return false;
         }
 
-        const juce::String modelPath = modelFile.getFullPathName();
+        modelPath = modelFile.getFullPathName();
         for (int c = 0; c < numCh; ++c) {
             states[c] = api.create(modelPath.toRawUTF8(), 18.0f, nullptr);
             if (!states[c]) {
@@ -91,55 +94,138 @@ public:
         }
 
         frameLen = static_cast<int>(api.getFrameLen(states[0]));
-        if (frameLen < 64 || frameLen > 1024) frameLen = 480;
+        if (frameLen < 64 || frameLen > 1024) { release(); return false; }
 
-        for (int c = 0; c < 2; ++c) {
-            inFifo[c].assign(static_cast<size_t>(frameLen), 0.0f);
-            outFifo[c].assign(static_cast<size_t>(frameLen), 0.0f);
-            fifoPos[c] = 0;
-            lastLim[c] = -1.0f;
-        }
-
-        preparedSr = sampleRate;
-        ready = true;
-        status.store(1);
-        return true;
+        // One extra frame of processing time for a typical realtime callback.
+        lead=std::clamp((std::max(1,blockSize)-1)/frameLen+1,1,8);
+        lastLim[0]=lastLim[1]=-1;
+        startEpoch=generation;
+        processedFrames=lateFrames=0;
+        ready=startThread(juce::Thread::Priority::high);
+        status.store(ready?1:0);
+        return ready;
     }
 
     void clearBuffers() noexcept {
-        for (int c = 0; c < 2; ++c) {
-            std::fill(inFifo[c].begin(), inFifo[c].end(), 0.0f);
-            std::fill(outFifo[c].begin(), outFifo[c].end(), 0.0f);
-            fifoPos[c] = 0;
-            lastLim[c] = -1.0f;
-        }
+        if(frameNumber || pos) ++generation;
+        pos=0; frameNumber=0; valid=false; silentFrames=0; alignedPeak=0;
+        input={}; output={};
     }
-
     bool isReady() const { return ready; }
-    int getLatencySamples() const { return ready ? (frameLen * 3) : 0; }
+    int getLatencySamples() const { return ready ? frameLen*(3+lead) : 0; }
+    std::atomic<unsigned> processedFrames{0}, lateFrames{0};
 
-    float processSample(int ch, float sample, float attenLimDb) {
-        if (!ready || ch < 0 || ch >= numCh || !states[ch]) return sample;
-        auto& api = getApi();
-        int idx = fifoPos[ch];
-        inFifo[ch][static_cast<size_t>(idx)] = sample;
-        float out = outFifo[ch][static_cast<size_t>(idx)];
-        ++idx;
-
-        if (idx >= frameLen) {
-            const float safeLim = std::clamp(attenLimDb, 1.0f, 65.0f);
-            if (api.setAttenLim && (lastLim[ch] < 0.0f || std::abs(safeLim - lastLim[ch]) > 0.25f)) {
-                api.setAttenLim(states[ch], safeLim);
-                lastLim[ch] = safeLim;
-            }
-            api.processFrame(states[ch], inFifo[ch].data(), outFifo[ch].data());
-            idx = 0;
+    // Each queue slot passes audio -> worker -> audio. Only offline bounces
+    // wait for inference. Never substitute a late prediction for a newer frame.
+    void process(const double* samples,double* clean,int channels,float limit,double blend,bool offline) noexcept {
+        for(int c=0;c<numCh;++c) {
+            input[c][pos]=float(samples[std::min(c,channels-1)]);
+            if(c<channels) alignedPeak=std::max(alignedPeak,std::abs(clean[c]));
+            if(valid && framePeak>0 && c<channels)
+                clean[c]+=blend*(output[c][pos]-clean[c]);
         }
-        fifoPos[ch] = idx;
-        return out;
+        if(++pos<frameLen) return;
+        pos=0;
+        // An all-zero recurrent output over a sustained, voiced input can
+        // otherwise mute the insert indefinitely even though it is finite.
+        if(valid && framePeak==0 && alignedPeak>.03 && silentFrames<5) ++silentFrames;
+        else silentFrames=0;
+        alignedPeak=0;
+        const auto write=submitted.load(std::memory_order_relaxed);
+        if(write-read<queue.size()) {
+            auto& item=queue[write%queue.size()];
+            item.data=input;
+            item.id=frameNumber;
+            item.epoch=generation;
+            item.limit=std::clamp(limit,1.f,65.f);
+            submitted.store(write+1,std::memory_order_release);
+        }
+        valid=false;
+        ++frameNumber;
+        if(frameNumber<=lead) return;
+        const auto wanted=frameNumber-lead-1;
+        const auto deadline=offline?juce::Time::getMillisecondCounterHiRes()+1500.:0.;
+        while(read<submitted.load(std::memory_order_relaxed)) {
+            if(read>=completed.load(std::memory_order_acquire)) {
+                if(!offline || threadShouldExit() || juce::Time::getMillisecondCounterHiRes()>=deadline) break;
+                juce::Thread::sleep(1);
+                continue;
+            }
+            auto& item=queue[read%queue.size()];
+            if(item.epoch==generation && item.id>wanted) break;
+            ++read;
+            if(item.epoch!=generation || item.id!=wanted) continue;
+            valid=item.ok;
+            if(valid) {
+                framePeak=item.peak;
+                if(framePeak==0 && silentFrames>=5) {
+                    valid=false;
+                    ++generation;
+                } else {
+                    output=item.data;
+                    ++processedFrames;
+                }
+            }
+            break;
+        }
+        if(!valid) ++lateFrames; // caller already supplied latency-matched clean audio
     }
 
 private:
+    using AudioFrame=std::array<std::array<float,1024>,2>;
+    struct Job {
+        AudioFrame data{};
+        uint64_t id{},epoch{};
+        float limit{},peak{};
+        bool ok{};
+    };
+    std::array<Job,16> queue{};
+    std::atomic<uint64_t> submitted{},completed{};
+    uint64_t read{},generation{},frameNumber{},startEpoch{};
+    int pos{},lead=1,silentFrames=0;
+    float framePeak=0;
+    double alignedPeak=0;
+    bool valid=false;
+    AudioFrame input{},output{};
+    juce::String modelPath;
+    void run() override {
+        auto& api=getApi();
+        uint64_t epoch=startEpoch;
+        bool recreate=false;
+        AudioFrame result{};
+        while(!threadShouldExit()) {
+            auto index=completed.load(std::memory_order_relaxed);
+            if(index==submitted.load(std::memory_order_acquire)) {wait(1);continue;}
+            auto& item=queue[index%queue.size()];
+            if(recreate || item.epoch!=epoch) {
+                epoch=item.epoch;
+                for(int c=0;c<numCh;++c) {
+                    if(states[c]) api.freeState(states[c]);
+                    states[c]=api.create(modelPath.toRawUTF8(),18.f,nullptr);
+                    lastLim[c]=-1;
+                }
+                recreate=false;
+            }
+            item.ok=true;
+            item.peak=0;
+            for(int c=0;c<numCh;++c) {
+                if(!states[c]) { item.ok=false; break; }
+                if(api.setAttenLim && std::abs(lastLim[c]-item.limit)>.25f) {
+                    api.setAttenLim(states[c],item.limit);
+                    lastLim[c]=item.limit;
+                }
+                api.processFrame(states[c],item.data[c].data(),result[c].data());
+                for(int j=0;j<frameLen;++j) {
+                    if(!std::isfinite(result[c][j]) || std::abs(result[c][j])>10.f) item.ok=false;
+                    item.peak=std::max(item.peak,std::abs(result[c][j]));
+                }
+            }
+            if(item.ok) item.data=result;
+            else recreate=true;
+            status.store(item.ok?1:0);
+            completed.store(index+1,std::memory_order_release);
+        }
+    }
     struct DfApi {
         juce::DynamicLibrary lib;
         FnCreate create = nullptr;
@@ -198,13 +284,12 @@ private:
     }
 
     bool ready = false;
-    double preparedSr = 0.0;
+
     int numCh = 1;
     int frameLen = 480;
 
     void* states[2] = { nullptr, nullptr };
-    std::vector<float> inFifo[2], outFifo[2];
-    int fifoPos[2] = { 0, 0 };
+
     float lastLim[2] = { -1.0f, -1.0f };
 };
 
@@ -219,8 +304,8 @@ public:
     std::atomic<int> state{ 0 };
     std::atomic<int> progressPct{ 0 };
 
-    std::atomic<float> hpfHz{ 82.0f };
-    std::atomic<float> mudHz{ 220.0f };
+    std::atomic<float> hpfHz{ 85.0f };
+    std::atomic<float> mudHz{ 315.0f };
     std::atomic<float> harshHz{ 2800.0f };
     std::atomic<float> sibHz{ 6800.0f };
     std::atomic<float> dynBoost{ 0.0f };
@@ -249,8 +334,8 @@ public:
     }
 
     void restoreLocked(float hpf, float mud, float harsh, float sib, float dyn) {
-        hpfHz.store(std::clamp(hpf, 72.0f, 100.0f));
-        mudHz.store(std::clamp(mud, 140.0f, 380.0f));
+        hpfHz.store(std::clamp(hpf, 85.0f, 100.0f));
+        mudHz.store(std::clamp(mud, 250.0f, 400.0f));
         harshHz.store(std::clamp(harsh, 2000.0f, 4200.0f));
         sibHz.store(std::clamp(sib, 5000.0f, 8500.0f));
         dynBoost.store(std::clamp(dyn, 0.0f, 0.8f));
@@ -378,8 +463,8 @@ private:
 
     void finalizeTargets() {
         const double f0    = findFundamentalFreq();
-        const double hpf   = std::clamp(f0 * 0.65, 72.0, 98.0);
-        const double mud   = findPeakFreq(140.0, 380.0, 220.0);
+        const double hpf   = std::clamp(f0 * 0.65, 85.0, 98.0);
+        const double mud   = findPeakFreq(250.0, 400.0, 315.0);
         const double harsh = findPeakFreq(2000.0, 4200.0, 2800.0);
         const double sib   = findPeakFreq(5000.0, 8500.0, 6800.0);
 
@@ -462,7 +547,7 @@ public:
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    void triggerRescan() { learner.resetScan(); }
+    void triggerRescan() { rescanRequested.store(true); }
 
     static juce::File getUserPresetDir() {
         auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
@@ -508,12 +593,12 @@ public:
 
         juce::XmlElement xml("VocalPrepUserPreset");
         xml.setAttribute("name", cleanName);
-        xml.setAttribute("voiceover", apvts.getRawParameterValue("mode")->load() > 0.5f);
-        xml.setAttribute("deBreath", apvts.getRawParameterValue("deBreath")->load() > 0.5f);
-        xml.setAttribute("amount", static_cast<double>(apvts.getRawParameterValue("amount")->load()));
-        xml.setAttribute("aiClean", static_cast<double>(apvts.getRawParameterValue("aiClean")->load()));
-        xml.setAttribute("warmth", static_cast<double>(apvts.getRawParameterValue("warmth")->load()));
-        xml.setAttribute("output", static_cast<double>(apvts.getRawParameterValue("output")->load()));
+        xml.setAttribute("voiceover", modeParam->load() > 0.5f);
+        xml.setAttribute("deBreath", deBreathParam->load() > 0.5f);
+        xml.setAttribute("amount", static_cast<double>(amountParam->load()));
+        xml.setAttribute("aiClean", static_cast<double>(aiCleanParam->load()));
+        xml.setAttribute("warmth", static_cast<double>(warmthParam->load()));
+        xml.setAttribute("output", static_cast<double>(outputParam->load()));
 
         auto outFile = getUserPresetDir().getChildFile(cleanName + ".xml");
         xml.writeTo(outFile);
@@ -563,25 +648,27 @@ public:
         return in == out;
     }
 
-    void prepareToPlay(double sampleRate, int) override {
+    void prepareToPlay(double sampleRate, int blockSize) override {
         int newLatency = 0;
         {
             const juce::SpinLock::ScopedLockType lock(dspLock);
             sr = std::max(sampleRate, 8000.0);
             const int activeCh = std::clamp(getTotalNumInputChannels(), 1, 2);
 
-            dfEngine.prepare(activeCh, sr);
+            dfEngine.prepare(activeCh, sr, blockSize);
+            transportPlaying=false;
             dryDelaySamples = std::clamp(dfEngine.getLatencySamples(), 0, kMaxDryDelay - 1);
-            newLatency = dryDelaySamples;
+            newLatency = dryDelaySamples + finalGuard.prepare(sr);
+            pendingReset=false;
 
             learner.prepare(sr);
 
-            const double initAmt = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
-            const double initAi  = std::clamp((double)apvts.getRawParameterValue("aiClean")->load() / 100.0, 0.0, 1.0);
-            const double initWrm = std::clamp((double)apvts.getRawParameterValue("warmth")->load() / 100.0, 0.0, 1.0);
-            const double initOut = (double)apvts.getRawParameterValue("output")->load();
-            const double initVo  = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
-            const double initPow = (apvts.getRawParameterValue("active")->load() > 0.5f) ? 1.0 : 0.0;
+            const double initAmt = std::clamp((double)amountParam->load() / 100.0, 0.0, 1.0);
+            const double initAi  = std::clamp((double)aiCleanParam->load() / 100.0, 0.0, 1.0);
+            const double initWrm = std::clamp((double)warmthParam->load() / 100.0, 0.0, 1.0);
+            const double initOut = (double)outputParam->load();
+            const double initVo  = (modeParam->load() > 0.5f) ? 1.0 : 0.0;
+            const double initPow = (activeParam->load() > 0.5f) ? 1.0 : 0.0;
 
             amountSm.prepare(sr, 0.025, initAmt);
             aiCleanSm.prepare(sr, 0.030, initAi);
@@ -590,7 +677,7 @@ public:
             isVoSm.prepare(sr, 0.035, initVo);
             powerSm.prepare(sr, 0.020, initPow);
             autoMakeupSm.prepare(sr, 0.025, dbToLin(initAmt * (3.0 + initVo * 2.5)));
-            ceilingLinSm.prepare(sr, 0.035, dbToLin(-3.0 + initVo * 2.0));
+
 
             hpfFreqSm.prepare(sr, 0.40, learner.hpfHz.load());
             mudFreqSm.prepare(sr, 0.40, learner.mudHz.load());
@@ -601,7 +688,6 @@ public:
             speechPeakEnv.setTimes(sr, 0.005, 3.5);
             midEnv.setTimes(sr, 0.025, 0.14);
             lmEnv.setTimes(sr, 0.025, 0.14);
-            umEnv.setTimes(sr, 0.025, 0.14);
             h1Env.setTimes(sr, 0.008, 0.080);
             h2Env.setTimes(sr, 0.008, 0.080);
             hiEnv.setTimes(sr, 0.04, 0.25);
@@ -620,10 +706,10 @@ public:
             peakComp.prepare(sr, 0.003, 0.045);
             levelComp.prepare(sr, 0.018, 0.140);
             limComp.prepare(sr, 0.0005, 0.080);
+            crestCoeff=-std::expm1(-1/(.3*sr));
 
-            bpMid.setBandpass(sr, 900.0, 0.65);
-            bpLm.setBandpass(sr, learner.mudHz.load(), 1.8);
-            bpUm.setBandpass(sr, 340.0, 1.7);
+            bpMid.setBandpass(sr, 1732.05, 0.866);
+            bpLm.setBandpass(sr, learner.mudHz.load(), 2.1);
             bpH1.setBandpass(sr, learner.harshHz.load(), 2.4);
             bpH2.setBandpass(sr, 3700.0, 2.2);
             bpHi.setBandpass(sr, 7000.0, 1.0);
@@ -636,9 +722,10 @@ public:
     }
 
     void resetSignal() {
+        finalGuard.reset();
         dfEngine.clearBuffers();
         learner.clearBuffers();
-        deBreath.prepare(sr, apvts.getRawParameterValue("deBreath")->load());
+        deBreath.prepare(sr, deBreathParam->load());
         matchGainLinSm.prepare(sr, 0.120, 1.0);
         for (int c = 0; c < 2; ++c) {
             rawDelayBuf[c].fill(0.0);
@@ -652,7 +739,6 @@ public:
             lpPlosive[c].setLowpass(sr, 125.0, 0.7071);
             lpPlosive[c].reset();
             eqLm[c].reset();
-            eqUm[c].reset();
             eqH1[c].reset();
             eqH2[c].reset();
             shelfAir[c].reset();
@@ -664,16 +750,18 @@ public:
         }
 
         inEnv.reset(); speechPeakEnv.reset();
-        midEnv.reset(); lmEnv.reset(); umEnv.reset();
+        midEnv.reset(); lmEnv.reset();
         h1Env.reset(); h2Env.reset(); hiEnv.reset();
         dryRmsEnv.reset(); wetRmsEnv.reset();
         gateEnv.reset(); plosiveEnv.reset(); plosiveBodyEnv.reset();
         sibEnv.reset(); bodyEnv.reset();
         tailFastEnv.reset(); tailSlowEnv.reset();
         peakComp.reset(); levelComp.reset(); limComp.reset();
-        bpMid.reset(); bpLm.reset(); bpUm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
+        bpMid.reset(); bpLm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
 
-        autoGainDb = 0.0; lmCutDb = 0.0; umCutDb = 0.0; h1CutDb = 0.0; h2CutDb = 0.0; airGainDb = 0.0;
+        crestPower=0;
+        crestAge=0;
+        autoGainDb = 0.0; lmCutDb = 0.0; h1CutDb = 0.0; h2CutDb = 0.0; airGainDb = 0.0;
         clipHoldSamples = 0;
         lowInHoldSamples = 0;
         ctrlCounter = 0;
@@ -694,29 +782,40 @@ public:
 
     void releaseResources() override {
         const juce::SpinLock::ScopedLockType lock(dspLock);
+        resetSignal();
         dfEngine.release();
+        dryDelaySamples=0;
     }
+
+    void reset() override { pendingReset=true; }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override {
         juce::ScopedNoDenormals noDenormals;
         if (sanitize(buffer)) pendingReset = true;
         const juce::SpinLock::ScopedTryLockType tryLock(dspLock);
         if (!tryLock.isLocked()) return;
+        if(auto* host=getPlayHead()) {
+            if(auto position=host->getPosition()) {
+                const bool playing=position->getIsPlaying();
+                if(playing!=transportPlaying) {transportPlaying=playing; pendingReset=true;}
+            }
+        }
         if (pendingReset.exchange(false)) resetSignal();
+        if (rescanRequested.exchange(false)) learner.resetScan();
 
         const int numCh = std::min(buffer.getNumChannels(), 2);
         const int numSamples = buffer.getNumSamples();
         if (numCh == 0 || numSamples == 0) return;
 
-        const bool targetActive = apvts.getRawParameterValue("active")->load() > 0.5f;
-        const bool matchBypass  = apvts.getRawParameterValue("match")->load() > 0.5f;
-        const double targetAmt  = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
-        const double targetAi   = std::clamp((double)apvts.getRawParameterValue("aiClean")->load() / 100.0, 0.0, 1.0);
-        const double targetWrm  = std::clamp((double)apvts.getRawParameterValue("warmth")->load() / 100.0, 0.0, 1.0);
-        const double targetOut  = (double)apvts.getRawParameterValue("output")->load();
-        const double targetVo   = (apvts.getRawParameterValue("mode")->load() > 0.5f) ? 1.0 : 0.0;
+        const bool targetActive = activeParam->load() > 0.5f;
+        const bool matchBypass  = matchParam->load() > 0.5f;
+        const double targetAmt  = std::clamp((double)amountParam->load() / 100.0, 0.0, 1.0);
+        const double targetAi   = std::clamp((double)aiCleanParam->load() / 100.0, 0.0, 1.0);
+        const double targetWrm  = std::clamp((double)warmthParam->load() / 100.0, 0.0, 1.0);
+        const double targetOut  = (double)outputParam->load();
+        const double targetVo   = (modeParam->load() > 0.5f) ? 1.0 : 0.0;
 
-        deBreath.mix.setTarget(apvts.getRawParameterValue("deBreath")->load());
+        deBreath.mix.setTarget(deBreathParam->load());
         powerSm.setTarget(targetActive ? 1.0 : 0.0);
         amountSm.setTarget(targetAmt);
         aiCleanSm.setTarget(targetAi);
@@ -724,7 +823,7 @@ public:
         outLinSm.setTarget(dbToLin(targetOut));
         isVoSm.setTarget(targetVo);
         autoMakeupSm.setTarget(dbToLin(targetAmt * (3.0 + targetVo * 2.5)));
-        ceilingLinSm.setTarget(dbToLin(-3.0 + targetVo * 2.0));
+
 
         hpfFreqSm.setTarget(learner.hpfHz.load());
         mudFreqSm.setTarget(learner.mudHz.load());
@@ -736,7 +835,7 @@ public:
         const double mudAlpha   = 1.0 - std::exp(-1.0 / (0.12 * sr));
         const double harshAlpha = 1.0 - std::exp(-1.0 / (0.045 * sr));
         const double airAlpha   = 1.0 - std::exp(-1.0 / (0.80 * sr));
-        bool dfActive     = dfEngine.isReady();
+        const bool dfActive=dfEngine.isReady(), offline=isNonRealtime();
 
         float* chL = buffer.getWritePointer(0);
         float* chR = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
@@ -754,8 +853,7 @@ public:
             const double isVo       = isVoSm.next();
             const double wetMix     = powerSm.next();
             const double makeupLin  = autoMakeupSm.next() * outLin;
-            const double ceilingDb  = -3.0 + isVo * 2.0;
-            const double ceilingLin = ceilingLinSm.next();
+            constexpr double ceilingDb = -1.5, ceilingLin = TruePeakGuard::ceiling;
 
             const double curHpfBase = hpfFreqSm.next();
             const double curMudHz   = mudFreqSm.next();
@@ -763,7 +861,7 @@ public:
             const double curSibHz   = sibFreqSm.next();
 
             const bool aiOn          = dfActive && (aiAmt > 0.05);
-            const double hpfHz       = std::clamp(curHpfBase + isVo * 5.0, 72.0, 102.0);
+            const double hpfHz       = std::clamp(curHpfBase + isVo * 5.0, 85.0, 102.0);
             const double gateThresh  = -50.0 + amount * 8.0;
             const double gateRatio   = 1.0 + amount * (aiOn ? 0.65 : (1.2 + isVo * 0.6));
             const double maxGateCut  = aiOn ? 4.5 : 14.0;
@@ -831,27 +929,19 @@ public:
 
             double cleanIn[2] = { lvlAligned[0], lvlAligned[1] };
             if (dfActive) {
-                for (int c = 0; c < numCh; ++c) {
-                    const double dfOut = static_cast<double>(
-                        dfEngine.processSample(c, static_cast<float>(leveledIn[c]), attenLimDb));
-                    if (!std::isfinite(dfOut) || std::abs(dfOut) > 10.0) {
-                        // Keep latency compensation and avoid reloading the DLL on the audio thread.
-                        dfActive = false;
-                        resetSignal();
-                        cleanIn[0] = lvlAligned[0];
-                        cleanIn[1] = lvlAligned[1];
-                        break;
-                    }
-                    cleanIn[c] = lvlAligned[c] * (1.0 - aiBlend) + dfOut * aiBlend;
-                }
-                if (numCh == 1) cleanIn[1] = cleanIn[0];
+                dfEngine.process(leveledIn,cleanIn,numCh,attenLimDb,aiBlend,offline);
+                if(numCh==1) cleanIn[1]=cleanIn[0];
             }
 
             // Stage 3: Zero-Click Smart Learn FFT
             const double monoClean = 0.5 * (cleanIn[0] + cleanIn[1]);
             learner.pushSample(monoClean);
 
-            // Stage 4: 24 dB/oct Cascaded HPF
+            // Third-order Butterworth: first order + Q=1 biquad, at least 85 Hz
+            if ((ctrlCounter & 31) == 0) for(int c=0;c<2;++c) {
+                hpf1[c].setFirstOrderHighpass(sr,hpfHz);
+                hpf2[c].setHighpass(sr,hpfHz,1.);
+            }
             double x[2] = {
                 hpf2[0].process(hpf1[0].process(cleanIn[0])),
                 hpf2[1].process(hpf1[1].process(cleanIn[1]))
@@ -861,21 +951,20 @@ public:
             // Adaptive Spectral Analysis (Auto-Tone capped when AI Clean > 40%)
             const double midDb = linToDb(midEnv.process(bpMid.process(m)));
             const double lmDb  = linToDb(lmEnv.process(bpLm.process(m)));
-            const double umDb  = linToDb(umEnv.process(bpUm.process(m)));
             const double h1Db  = linToDb(h1Env.process(bpH1.process(m)));
             const double h2Db  = linToDb(h2Env.process(bpH2.process(m)));
             const double hiDb  = linToDb(hiEnv.process(bpHi.process(m)));
 
-            double targetLm = 0.0, targetUm = 0.0;
+            // A single bell avoids double-cutting overlapping low-mid bands.
+            const double dominance = std::max(0.,lmDb-midDb);
+            const double extra = 2.25*std::clamp(dominance/4.,0.,1.);
+            const double targetLm = lmDb > -52. ? -std::min(4.5,amount*(dominance*.85+2*extra)) : 0.;
             double targetH1 = 0.0, targetH2 = 0.0;
             if (midDb > -44.0) {
-                targetLm = -std::min(6.0, std::max(0.0, (lmDb - midDb) + 4.0) * amount * 0.85);
-                targetUm = -std::min(4.5, std::max(0.0, (umDb - midDb) + 5.5) * amount * 0.70);
                 targetH1 = -std::min(4.5, std::max(0.0, (h1Db - midDb) + 7.5) * amount * 0.65);
                 targetH2 = -std::min(4.0, std::max(0.0, (h2Db - midDb) + 9.5) * amount * 0.60);
             }
             lmCutDb += mudAlpha * (targetLm - lmCutDb);
-            umCutDb += mudAlpha * (targetUm - umCutDb);
             h1CutDb += harshAlpha * (targetH1 - h1CutDb);
             h2CutDb += harshAlpha * (targetH2 - h2CutDb);
 
@@ -888,13 +977,10 @@ public:
             }
 
             if ((ctrlCounter++ & 31) == 0) {
-                bpLm.setBandpass(sr, curMudHz, 1.9);
+                bpLm.setBandpass(sr, curMudHz, 2.1);
                 bpH1.setBandpass(sr, curHarshHz, 2.5);
                 for (int c = 0; c < numCh; ++c) {
-                    hpf1[c].setHighpass(sr, hpfHz, 0.7071);
-                    hpf2[c].setHighpass(sr, hpfHz, 0.7071);
-                    eqLm[c].setPeak(sr, curMudHz, 2.0, lmCutDb);
-                    eqUm[c].setPeak(sr, std::clamp(curMudHz * 1.65, 280.0, 520.0), 1.8, umCutDb);
+                    eqLm[c].setPeak(sr, curMudHz, 1.4, lmCutDb);
                     eqH1[c].setPeak(sr, curHarshHz, 2.6, h1CutDb);
                     eqH2[c].setPeak(sr, std::clamp(curHarshHz * 1.35, 3200.0, 4800.0), 2.3, h2CutDb);
                     bpSib[c].setBandpass(sr, curSibHz, 1.35);
@@ -937,7 +1023,6 @@ public:
             for (int c = 0; c < numCh; ++c) {
                 double s = x[c] - lowBand[c] * plosSubFactor;
                 s = eqLm[c].process(s);
-                s = eqUm[c].process(s);
                 s = eqH1[c].process(s);
                 s = eqH2[c].process(s);
                 x[c] = s;
@@ -980,14 +1065,23 @@ public:
             }
 
             const double preLimPk = (numCh > 1) ? std::max(std::abs(x[0]), std::abs(x[1])) : std::abs(x[0]);
-            const double limG = limComp.computeGainLin(preLimPk, ceilingDb, 20.0);
+            // Only trim isolated peaks above the established vocal RMS.
+            // Avoid amplifying breaths or forcing dynamics onto quiet passages.
+            crestPower+=crestCoeff*(preLimPk*preLimPk-crestPower);
+            if(crestAge<int(sr*.3)) ++crestAge;
+            double peakCeiling=ceilingLin;
+            if(crestAge>=int(sr*.3) && crestPower>1.e-4) {
+                const double vocalPeak=std::sqrt(crestPower)*4.46683592; // RMS + 13 dB, before soft-knee energy reduction
+                peakCeiling=std::clamp(vocalPeak,ceilingLin*(1-.88*lvlScale),ceilingLin);
+            }
+            const double limG = limComp.computeGainLin(preLimPk, std::min(ceilingDb,linToDb(peakCeiling)), 20.0);
 
             double wetMono = 0.0;
             double dryMono = 0.5 * (dryAligned[0] + dryAligned[numCh > 1 ? 1 : 0]);
             double wetOut[2] = { 0.0, 0.0 };
 
             for (int c = 0; c < numCh; ++c) {
-                wetOut[c] = softClipCeiling(x[c] * limG, ceilingLin);
+                wetOut[c] = softClipCeiling(x[c] * limG, peakCeiling);
                 wetMono += wetOut[c];
             }
             wetMono /= static_cast<double>(numCh);
@@ -1002,7 +1096,15 @@ public:
 
             for (int c = 0; c < numCh; ++c) {
                 const double dryCompensated = std::clamp(dryAligned[c] * dryMatchGain, -0.99, 0.99);
-                const double outSample = dryCompensated * (1.0 - wetMix) + wetOut[c] * wetMix;
+                wetOut[c] = dryCompensated * (1.0 - wetMix) + wetOut[c] * wetMix;
+                if (!std::isfinite(wetOut[c]) || std::abs(wetOut[c])>10.) {
+                    wetOut[c]=0;
+                    resetSignal();
+                }
+            }
+            finalGuard.process(wetOut,numCh);
+            for (int c=0;c<numCh;++c) {
+                const double outSample = wetOut[c];
                 blockOutPeak = std::max(blockOutPeak, std::abs(outSample));
                 if (c == 0) chL[i] = static_cast<float>(outSample);
                 else if (chR) chR[i] = static_cast<float>(outSample);
@@ -1013,7 +1115,7 @@ public:
         const float visScale = static_cast<float>(powerSm.current);
         meterLevel.store(static_cast<float>(lastEffGainDb) * visScale);
         meterCompGr.store(static_cast<float>(std::clamp(blockPeakGrDb, 0.0, 12.0)) * visScale);
-        meterMud.store(static_cast<float>(-std::min(lmCutDb, umCutDb)) * visScale);
+        meterMud.store(static_cast<float>(-lmCutDb) * visScale);
         meterHarsh.store(static_cast<float>(-std::min(h1CutDb, h2CutDb)) * visScale);
         meterTone.store(static_cast<float>(airGainDb) * visScale);
         meterInDb.store(static_cast<float>(std::clamp(linToDb(blockInPeak), -60.0, 0.0)));
@@ -1043,6 +1145,9 @@ public:
                 int savedIdx = static_cast<int>(tree.getProperty("presetIdx"));
                 currentPreset.store(std::clamp(savedIdx, 0, std::max(0, static_cast<int>(presets.size()) - 1)));
             }
+            apvts.replaceState(tree);
+            const juce::SpinLock::ScopedLockType lock(dspLock);
+            rescanRequested=false;
             if (static_cast<bool>(tree.getProperty("learnLocked", false))) {
                 learner.restoreLocked(
                     static_cast<float>(tree.getProperty("learnHpf", 82.0f)),
@@ -1050,8 +1155,7 @@ public:
                     static_cast<float>(tree.getProperty("learnHarsh", 2800.0f)),
                     static_cast<float>(tree.getProperty("learnSib", 6800.0f)),
                     static_cast<float>(tree.getProperty("learnDyn", 0.0f)));
-            }
-            apvts.replaceState(tree);
+            } else learner.resetScan();
         }
     }
 
@@ -1070,9 +1174,19 @@ public:
     std::atomic<int> currentPreset{ 0 };
 
 private:
-    static constexpr int kMaxDryDelay = 4096;
+    static constexpr int kMaxDryDelay = 16384;
+    bool transportPlaying=false;
 
-    std::atomic<bool> pendingReset{false};
+    TruePeakGuard finalGuard;
+    std::atomic<bool> pendingReset{false},rescanRequested{false};
+    std::atomic<float>* const activeParam=apvts.getRawParameterValue("active");
+    std::atomic<float>* const matchParam=apvts.getRawParameterValue("match");
+    std::atomic<float>* const amountParam=apvts.getRawParameterValue("amount");
+    std::atomic<float>* const aiCleanParam=apvts.getRawParameterValue("aiClean");
+    std::atomic<float>* const warmthParam=apvts.getRawParameterValue("warmth");
+    std::atomic<float>* const outputParam=apvts.getRawParameterValue("output");
+    std::atomic<float>* const modeParam=apvts.getRawParameterValue("mode");
+    std::atomic<float>* const deBreathParam=apvts.getRawParameterValue("deBreath");
     juce::SpinLock dspLock;
     double sr = 48000.0;
     int dryDelaySamples = 0;
@@ -1080,16 +1194,18 @@ private:
     std::array<double, kMaxDryDelay> lvlDelayBuf[2]{};
     int delayWrite[2] = { 0, 0 };
 
-    ParamSmoother amountSm, aiCleanSm, warmthSm, outLinSm, isVoSm, powerSm, autoMakeupSm, ceilingLinSm, matchGainLinSm;
+    ParamSmoother amountSm, aiCleanSm, warmthSm, outLinSm, isVoSm, powerSm, autoMakeupSm, matchGainLinSm;
     ParamSmoother hpfFreqSm, mudFreqSm, harshFreqSm, sibFreqSm;
-    EnvFollower inEnv, speechPeakEnv, midEnv, lmEnv, umEnv, h1Env, h2Env, hiEnv, dryRmsEnv, wetRmsEnv;
+    EnvFollower inEnv, speechPeakEnv, midEnv, lmEnv, h1Env, h2Env, hiEnv, dryRmsEnv, wetRmsEnv;
     EnvFollower gateEnv, plosiveEnv, plosiveBodyEnv, sibEnv, bodyEnv, tailFastEnv, tailSlowEnv;
     LinkedDeBreath deBreath;
     LinkedComp peakComp, levelComp, limComp;
-    Biquad bpMid, bpLm, bpUm, bpH1, bpH2, bpHi;
-    Biquad hpf1[2], hpf2[2], lpPlosive[2], eqLm[2], eqUm[2], eqH1[2], eqH2[2], shelfAir[2], bpSib[2], bpBody[2];
+    Biquad bpMid, bpLm, bpH1, bpH2, bpHi;
+    Biquad hpf1[2], hpf2[2], lpPlosive[2], eqLm[2], eqH1[2], eqH2[2], shelfAir[2], bpSib[2], bpBody[2];
     WarmSaturator sat[2];
-    double autoGainDb = 0.0, lmCutDb = 0.0, umCutDb = 0.0, h1CutDb = 0.0, h2CutDb = 0.0, airGainDb = 0.0;
+    double autoGainDb = 0.0, lmCutDb = 0.0, h1CutDb = 0.0, h2CutDb = 0.0, airGainDb = 0.0;
+    double crestPower=0,crestCoeff=0;
+    int crestAge=0;
     int clipHoldSamples = 0;
     int lowInHoldSamples = 0;
     int ctrlCounter = 0;

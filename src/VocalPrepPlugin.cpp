@@ -64,25 +64,8 @@ public:
 
         auto& api = getApi();
 
-        if (ready && targetCh == numCh && std::abs(sampleRate - preparedSr) < 1.0) {
-            std::vector<float> zeroIn(static_cast<size_t>(frameLen), 0.0f);
-            std::vector<float> zeroOut(static_cast<size_t>(frameLen), 0.0f);
-            for (int c = 0; c < numCh; ++c) {
-                if (states[c] && api.processFrame) {
-                    for (int f = 0; f < 4; ++f)
-                        api.processFrame(states[c], zeroIn.data(), zeroOut.data());
-                }
-            }
-            for (int c = 0; c < 2; ++c) {
-                std::fill(inFifo[c].begin(), inFifo[c].end(), 0.0f);
-                std::fill(outFifo[c].begin(), outFifo[c].end(), 0.0f);
-                fifoPos[c] = 0;
-                lastLim[c] = -1.0f;
-            }
-            status.store(1);
-            return true;
-        }
-
+        // Recreate recurrent model state only on the host preparation thread.
+        clearBuffers();
         release();
         numCh = targetCh;
 
@@ -121,6 +104,15 @@ public:
         ready = true;
         status.store(1);
         return true;
+    }
+
+    void clearBuffers() noexcept {
+        for (int c = 0; c < 2; ++c) {
+            std::fill(inFifo[c].begin(), inFifo[c].end(), 0.0f);
+            std::fill(outFifo[c].begin(), outFifo[c].end(), 0.0f);
+            fifoPos[c] = 0;
+            lastLim[c] = -1.0f;
+        }
     }
 
     bool isReady() const { return ready; }
@@ -240,6 +232,12 @@ public:
     }
 
     void prepare(double sampleRate) { sr = std::max(sampleRate, 8000.0); }
+
+    void clearBuffers() {
+        buf.fill(0); re.fill(0); im.fill(0); accSpec.fill(0);
+        writePos = 0;
+        if (state.load() != 2) resetScan();
+    }
 
     void resetScan() {
         writePos = 0;
@@ -576,12 +574,6 @@ public:
             dryDelaySamples = std::clamp(dfEngine.getLatencySamples(), 0, kMaxDryDelay - 1);
             newLatency = dryDelaySamples;
 
-            for (int c = 0; c < 2; ++c) {
-                rawDelayBuf[c].fill(0.0);
-                lvlDelayBuf[c].fill(0.0);
-                delayWrite[c] = 0;
-            }
-
             learner.prepare(sr);
 
             const double initAmt = std::clamp((double)apvts.getRawParameterValue("amount")->load() / 100.0, 0.0, 1.0);
@@ -599,7 +591,6 @@ public:
             powerSm.prepare(sr, 0.020, initPow);
             autoMakeupSm.prepare(sr, 0.025, dbToLin(initAmt * (3.0 + initVo * 2.5)));
             ceilingLinSm.prepare(sr, 0.035, dbToLin(-3.0 + initVo * 2.0));
-            matchGainLinSm.prepare(sr, 0.120, 1.0);
 
             hpfFreqSm.prepare(sr, 0.40, learner.hpfHz.load());
             mudFreqSm.prepare(sr, 0.40, learner.mudHz.load());
@@ -626,7 +617,6 @@ public:
             tailFastEnv.setTimes(sr, 0.004, 0.045);
             tailSlowEnv.setTimes(sr, 0.025, 0.220);
 
-            deBreath.prepare(sr, apvts.getRawParameterValue("deBreath")->load());
             peakComp.prepare(sr, 0.003, 0.045);
             levelComp.prepare(sr, 0.018, 0.140);
             limComp.prepare(sr, 0.0005, 0.080);
@@ -638,41 +628,68 @@ public:
             bpH2.setBandpass(sr, 3700.0, 2.2);
             bpHi.setBandpass(sr, 7000.0, 1.0);
 
-            for (int c = 0; c < 2; ++c) {
-                hpf1[c].reset();
-                hpf2[c].reset();
-                lpPlosive[c].setLowpass(sr, 125.0, 0.7071);
-                lpPlosive[c].reset();
-                eqLm[c].reset();
-                eqUm[c].reset();
-                eqH1[c].reset();
-                eqH2[c].reset();
-                shelfAir[c].reset();
-                bpSib[c].setBandpass(sr, learner.sibHz.load(), 1.35);
-                bpBody[c].setBandpass(sr, 1100.0, 0.55);
-                bpSib[c].reset();
-                bpBody[c].reset();
-                sat[c].prepare(sr);
-            }
-
-            inEnv.reset(); speechPeakEnv.reset();
-            midEnv.reset(); lmEnv.reset(); umEnv.reset();
-            h1Env.reset(); h2Env.reset(); hiEnv.reset();
-            dryRmsEnv.reset(); wetRmsEnv.reset();
-            gateEnv.reset(); plosiveEnv.reset(); plosiveBodyEnv.reset();
-            sibEnv.reset(); bodyEnv.reset();
-            tailFastEnv.reset(); tailSlowEnv.reset();
-            peakComp.reset(); levelComp.reset(); limComp.reset();
-            bpMid.reset(); bpLm.reset(); bpUm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
-
-            autoGainDb = 0.0; lmCutDb = 0.0; umCutDb = 0.0; h1CutDb = 0.0; h2CutDb = 0.0; airGainDb = 0.0;
-            clipHoldSamples = 0;
-            lowInHoldSamples = 0;
-            ctrlCounter = 0;
+            resetSignal();
         }
 
         if (newLatency != getLatencySamples())
             setLatencySamples(newLatency);
+    }
+
+    void resetSignal() {
+        dfEngine.clearBuffers();
+        learner.clearBuffers();
+        deBreath.prepare(sr, apvts.getRawParameterValue("deBreath")->load());
+        matchGainLinSm.prepare(sr, 0.120, 1.0);
+        for (int c = 0; c < 2; ++c) {
+            rawDelayBuf[c].fill(0.0);
+            lvlDelayBuf[c].fill(0.0);
+            delayWrite[c] = 0;
+        }
+
+        for (int c = 0; c < 2; ++c) {
+            hpf1[c].reset();
+            hpf2[c].reset();
+            lpPlosive[c].setLowpass(sr, 125.0, 0.7071);
+            lpPlosive[c].reset();
+            eqLm[c].reset();
+            eqUm[c].reset();
+            eqH1[c].reset();
+            eqH2[c].reset();
+            shelfAir[c].reset();
+            bpSib[c].setBandpass(sr, learner.sibHz.load(), 1.35);
+            bpBody[c].setBandpass(sr, 1100.0, 0.55);
+            bpSib[c].reset();
+            bpBody[c].reset();
+            sat[c].prepare(sr);
+        }
+
+        inEnv.reset(); speechPeakEnv.reset();
+        midEnv.reset(); lmEnv.reset(); umEnv.reset();
+        h1Env.reset(); h2Env.reset(); hiEnv.reset();
+        dryRmsEnv.reset(); wetRmsEnv.reset();
+        gateEnv.reset(); plosiveEnv.reset(); plosiveBodyEnv.reset();
+        sibEnv.reset(); bodyEnv.reset();
+        tailFastEnv.reset(); tailSlowEnv.reset();
+        peakComp.reset(); levelComp.reset(); limComp.reset();
+        bpMid.reset(); bpLm.reset(); bpUm.reset(); bpH1.reset(); bpH2.reset(); bpHi.reset();
+
+        autoGainDb = 0.0; lmCutDb = 0.0; umCutDb = 0.0; h1CutDb = 0.0; h2CutDb = 0.0; airGainDb = 0.0;
+        clipHoldSamples = 0;
+        lowInHoldSamples = 0;
+        ctrlCounter = 0;
+    }
+
+    static bool sanitize(juce::AudioBuffer<float>& buffer) noexcept {
+        bool fault = false;
+        for (int c = 0; c < buffer.getNumChannels(); ++c) {
+            auto* data = buffer.getWritePointer(c);
+            for (int i = 0; i < buffer.getNumSamples(); ++i)
+                if (!std::isfinite(data[i]) || std::abs(data[i]) > 10.0f) {
+                    data[i] = 0.0f;
+                    fault = true;
+                }
+        }
+        return fault;
     }
 
     void releaseResources() override {
@@ -682,8 +699,10 @@ public:
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override {
         juce::ScopedNoDenormals noDenormals;
+        if (sanitize(buffer)) pendingReset = true;
         const juce::SpinLock::ScopedTryLockType tryLock(dspLock);
         if (!tryLock.isLocked()) return;
+        if (pendingReset.exchange(false)) resetSignal();
 
         const int numCh = std::min(buffer.getNumChannels(), 2);
         const int numSamples = buffer.getNumSamples();
@@ -717,7 +736,7 @@ public:
         const double mudAlpha   = 1.0 - std::exp(-1.0 / (0.12 * sr));
         const double harshAlpha = 1.0 - std::exp(-1.0 / (0.045 * sr));
         const double airAlpha   = 1.0 - std::exp(-1.0 / (0.80 * sr));
-        const bool dfActive     = dfEngine.isReady();
+        bool dfActive     = dfEngine.isReady();
 
         float* chL = buffer.getWritePointer(0);
         float* chR = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
@@ -815,6 +834,14 @@ public:
                 for (int c = 0; c < numCh; ++c) {
                     const double dfOut = static_cast<double>(
                         dfEngine.processSample(c, static_cast<float>(leveledIn[c]), attenLimDb));
+                    if (!std::isfinite(dfOut) || std::abs(dfOut) > 10.0) {
+                        // Keep latency compensation and avoid reloading the DLL on the audio thread.
+                        dfActive = false;
+                        resetSignal();
+                        cleanIn[0] = lvlAligned[0];
+                        cleanIn[1] = lvlAligned[1];
+                        break;
+                    }
                     cleanIn[c] = lvlAligned[c] * (1.0 - aiBlend) + dfOut * aiBlend;
                 }
                 if (numCh == 1) cleanIn[1] = cleanIn[0];
@@ -982,6 +1009,7 @@ public:
             }
         }
 
+        if (sanitize(buffer)) { resetSignal(); return; }
         const float visScale = static_cast<float>(powerSm.current);
         meterLevel.store(static_cast<float>(lastEffGainDb) * visScale);
         meterCompGr.store(static_cast<float>(std::clamp(blockPeakGrDb, 0.0, 12.0)) * visScale);
@@ -1044,6 +1072,7 @@ public:
 private:
     static constexpr int kMaxDryDelay = 4096;
 
+    std::atomic<bool> pendingReset{false};
     juce::SpinLock dspLock;
     double sr = 48000.0;
     int dryDelaySamples = 0;

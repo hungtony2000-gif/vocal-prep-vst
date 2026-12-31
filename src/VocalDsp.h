@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace {
@@ -38,6 +39,11 @@ struct Biquad {
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
         return y;
+    }
+
+    void setFirstOrderHighpass(double sr,double freq) {
+        const double k=std::tan(kPi*freq/sr);
+        b0=1/(1+k); b1=-b0; b2=a2=0; a1=(k-1)*b0;
     }
 
     void setHighpass(double sr, double freq, double Q = 0.7071) {
@@ -226,6 +232,62 @@ struct WarmSaturator {
         double wet = postTilt.process(clean);
         double mix = std::clamp(warmthAmount * 0.85, 0.0, 0.85);
         return x * (1.0 - mix) + wet * mix;
+    }
+};
+
+// Linked lookahead gain. Detect inter-sample peaks with three fractional
+// phases plus the original sample. All storage lives in the processor.
+class TruePeakGuard {
+    static constexpr int size=1024, mask=size-1, taps=16;
+    std::array<std::array<double,size>,2> delay{};
+    std::array<std::array<double,taps>,3> fir{};
+    int pos=0, hold=0, latency=48;
+    double gain=1, target=1, step=0, release=0;
+public:
+    static constexpr double ceiling=0.8413951416451951; // -1.5 dBTP
+    int prepare(double sr) {
+        latency=std::clamp(int(sr*.00125),10,size-1);
+        release=-std::expm1(-1/(.075*sr));
+        for(int phase=0;phase<3;++phase) {
+            double sum=0;
+            for(int i=0;i<taps;++i) {
+                double x=i-8+(phase+1)*.25;
+                double w=.42+.5*std::cos(kPi*x/8)+.08*std::cos(kPi*x/4);
+                sum+=(fir[phase][i]=w*std::sin(kPi*x)/(kPi*x));
+            }
+            for(auto& c:fir[phase]) c/=sum;
+        }
+        reset();
+        return latency;
+    }
+    void reset() noexcept {
+        for(auto& c:delay) c.fill(0);
+        pos=hold=0; gain=target=1; step=0;
+    }
+    void process(double* frame,int channels) noexcept {
+        double peak=0;
+        for(int c=0;c<channels;++c) {
+            auto& d=delay[c];
+            d[pos]=frame[c];
+            peak=std::max(peak,std::abs(frame[c]));
+            for(const auto& phase:fir) {
+                double value=0;
+                for(int j=0;j<taps;++j) value+=phase[j]*d[(pos-j)&mask];
+                peak=std::max(peak,std::abs(value));
+            }
+        }
+        // Margin for finite interpolation and gain modulation between samples.
+        const double required=std::min(1.,ceiling*.975/std::max(peak,1.e-9));
+        if(required<target) {
+            target=required;
+            step=std::max(step,(gain-target)/std::max(1,latency-9));
+        }
+        if(required<=target && required<1) hold=latency+8;
+        if(hold>0) { --hold; gain=std::max(target,gain-step); }
+        else { gain+=release*(1-gain); target=gain; step=0; }
+        for(int c=0;c<channels;++c)
+            frame[c]=std::clamp(delay[c][(pos-latency)&mask]*gain,-ceiling,ceiling);
+        pos=(pos+1)&mask;
     }
 };
 

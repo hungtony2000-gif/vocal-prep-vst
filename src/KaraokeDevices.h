@@ -40,6 +40,22 @@ void restoreFx(KaraokeAudio& audio, const XmlElement& xml) {
     fx.echo = intensity("echoPercent", fx.echo);
     fx.reverb = intensity("reverbPercent", fx.reverb);
     audio.fx = fx;
+    audio.tone=styles[fx.style].tonePercent*.01f;
+    auto tune=karaoke::TuneSettings::preset(fx.style);
+    tune.glue=uint8_t(jlimit(0,100,xml.getIntAttribute("beatGlue",tune.glue)));
+    tune.speed=uint8_t(jlimit(0,120,xml.getIntAttribute("retune",tune.speed)));
+    tune.humanize=uint8_t(jlimit(0,100,xml.getIntAttribute("humanize",tune.humanize)));
+    tune.enabled=xml.getBoolAttribute("autoTune",tune.enabled!=0);
+    tune.root=int8_t(jlimit(-1,11,xml.getIntAttribute("keyRoot",-1)));
+    tune.scale=karaoke::Scale(jlimit(0,2,xml.getIntAttribute("scale",0)));
+    audio.tuning=tune;
+    auto restore=[&](karaoke::VocalChannelStrip& mic,String prefix) {
+        mic.gainDb=jlimit(-24.f,24.f,float(xml.getDoubleAttribute(prefix+"Gain",0)));
+        mic.muted=xml.getBoolAttribute(prefix+"Mute",false);
+        mic.autoTune=xml.getBoolAttribute(prefix+"Tune",tune.enabled!=0);
+    };
+    restore(audio.mic1Strip,"mic1");
+    restore(audio.mic2Strip,"mic2");
 }
 
 void storeFx(const KaraokeAudio& audio, XmlElement& xml) {
@@ -48,6 +64,20 @@ void storeFx(const KaraokeAudio& audio, XmlElement& xml) {
     xml.setAttribute("preset", int(fx.style));
     xml.setAttribute("echoPercent", int(fx.echo));
     xml.setAttribute("reverbPercent", int(fx.reverb));
+    const auto tune=audio.tuning.load();
+    xml.setAttribute("beatGlue",int(tune.glue));
+    xml.setAttribute("retune",int(tune.speed));
+    xml.setAttribute("humanize",int(tune.humanize));
+    xml.setAttribute("autoTune",bool(tune.enabled));
+    xml.setAttribute("keyRoot",int(tune.root));
+    xml.setAttribute("scale",int(tune.scale));
+    auto store=[&](const karaoke::VocalChannelStrip& mic,String prefix) {
+        xml.setAttribute(prefix+"Gain",mic.gainDb.load());
+        xml.setAttribute(prefix+"Mute",mic.muted.load());
+        xml.setAttribute(prefix+"Tune",mic.autoTune.load());
+    };
+    store(audio.mic1Strip,"mic1");
+    store(audio.mic2Strip,"mic2");
 }
 
 String latencyText(double rate, int inputSamples, int outputSamples) {
@@ -64,7 +94,8 @@ public:
     const File settings = File::getSpecialLocation(File::userApplicationDataDirectory)
                             .getChildFile("VocalPrepKaraoke/audio_settings.xml");
 
-    KaraokeHolder() {
+    explicit KaraokeHolder(bool connect=true) {
+        if(!connect) return;
         if (auto xml = XmlDocument::parse(settings)) restoreFx(audio, *xml);
         manager.addAudioCallback(&audio);
         reconnect();
@@ -86,35 +117,37 @@ public:
     void deviceChanged() {
         if (!busy && !(running() && asio())) schedule();
     }
-    void choose(int index) {
-        if (!isPositiveAndBelow(index, channels.size()) || !running()) return;
-        auto mask = manager.getCurrentAudioDevice()->getActiveInputChannels();
-        if (!mask[index]) {
-            // The device selector may have opened only a subset of the inputs.
-            auto setup = manager.getAudioDeviceSetup();
-            setup.useDefaultInputChannels = false;
-            setup.inputChannels = mask;
-            setup.inputChannels.setBit(index);
-            if (manager.setAudioDeviceSetup(setup, true).isNotEmpty() || !running()) return;
-            mask = manager.getCurrentAudioDevice()->getActiveInputChannels();
-            if (!mask[index]) return;
+    void mapBeat() {
+        if(beatStart<0 || !running()) return;
+        const auto mask=manager.getCurrentAudioDevice()->getActiveInputChannels();
+        const int l=callbackIndex(mask,beatStart), r=callbackIndex(mask,beatStart+1);
+        if(l<0 || r<0) beatStart=-1;
+        audio.beatPair=beatStart<0 ? -1 : (r<<16)|l;
+    }
+    int beatStart=-1;
+    void chooseBeat(int first) {
+        if(first<0) { beatStart=first; audio.beatPair=first; return; }
+        if(!running() || first+1>=channels.size() || first<2) return;
+        auto mask=manager.getCurrentAudioDevice()->getActiveInputChannels();
+        if(!mask[first] || !mask[first+1]) {
+            auto setup=manager.getAudioDeviceSetup();
+            setup.useDefaultInputChannels=false;
+            setup.inputChannels=mask;
+            setup.inputChannels.setRange(first,2,true);
+            if(manager.setAudioDeviceSetup(setup,true).isNotEmpty() || !running()) return;
         }
-        selected = index;
-        audio.input = callbackIndex(mask, index);
+        beatStart=first;
+        mapBeat();
         persist();
     }
-    int selectedChannel() const { return selected; }
     void persist() {
         const bool connected = running();
         auto xml = connected ? manager.createStateXml() : XmlDocument::parse(settings);
         if (!xml) xml = std::make_unique<XmlElement>("DEVICESETUP");
         if (connected) {
-            if (asio()) preferred = selected;
             auto* d = manager.getCurrentAudioDevice();
             xml->setAttribute("audioDeviceRate", d->getCurrentSampleRate());
             xml->setAttribute("audioDeviceBufferSize", d->getCurrentBufferSizeSamples());
-            xml->setAttribute("selectedInput", selected);
-            xml->setAttribute("asioInput", preferred);
         }
         storeFx(audio, *xml);
         saveFailed = settings.getParentDirectory().createDirectory().failed() || !xml->writeTo(settings);
@@ -123,12 +156,16 @@ public:
     void reconnect() {
         ScopedValueSetter<bool> lock(busy, true);
         pending = 0;
+        if(beatStart>=0) chooseBeat(-1);
         manager.closeAudioDevice();
         topology = scan();
         auto xml = XmlDocument::parse(settings);
         if (xml && xml->hasTagName("DEVICESETUP")) {
-            selected = xml->getIntAttribute("selectedInput");
-            preferred = xml->getIntAttribute("asioInput", selected);
+            // Migrate the former single-input selection without dropping loopback channels.
+            BigInteger inputs;
+            inputs.parseString(xml->getStringAttribute("audioDeviceInChans"),2);
+            inputs.setRange(0,2,true);
+            xml->setAttribute("audioDeviceInChans",inputs.toString(2));
             if (open(*xml)) {
                 refresh();
                 if (!asio()) schedule();
@@ -141,7 +178,7 @@ public:
 
 private:
     String topology;
-    int selected = 0, preferred = 0, ticks = 0;
+    int ticks = 0;
     unsigned lastBeat = 0;
     double pending = 0;
     bool busy = false;
@@ -192,7 +229,6 @@ private:
                 if (open(xml)) {
                     auto* d = manager.getCurrentAudioDevice();
                     if (d->getCurrentSampleRate() == 48000 && d->getCurrentBufferSizeSamples() <= 128) {
-                        selected = preferred;
                         return true;
                     }
                     manager.closeAudioDevice();
@@ -221,11 +257,12 @@ private:
         if (!running()) return;
         auto* d = manager.getCurrentAudioDevice();
         const auto names = d->getInputChannelNames();
-        const auto mask = d->getActiveInputChannels();
+
         for (int i = 0; i < names.size(); ++i) {
             channels.add("In " + String(i+1) + String::fromUTF8("  •  ") + names[i]);
         }
-        choose(isPositiveAndBelow(selected, names.size()) && mask[selected] ? selected : mask.findNextSetBit(0));
+        mapBeat();
+        persist();
     }
     void schedule() { pending = Time::getMillisecondCounterHiRes() + 1500; }
     void changeListenerCallback(ChangeBroadcaster*) override {

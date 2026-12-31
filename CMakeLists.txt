@@ -62,7 +62,14 @@ if(WIN32)
         NEEDS_MIDI_OUTPUT FALSE
         FORMATS Standalone
         COPY_PLUGIN_AFTER_BUILD FALSE)
-    target_sources(VocalPrepKaraoke PRIVATE src/Karaoke.cpp)
+    target_sources(VocalPrepKaraoke PRIVATE src/Karaoke.cpp
+        Source/DSP/VocalChannelStrip.cpp
+        Source/DSP/BeatGlueProcessor.cpp
+        Source/DSP/BeatKeyDetector.cpp
+        Source/DSP/VocalAutoTuneProcessor.cpp
+        Source/DSP/SystemBeatInput.cpp)
+    target_compile_features(VocalPrepKaraoke PRIVATE cxx_std_20)
+    target_link_libraries(VocalPrepKaraoke PRIVATE Mmdevapi)
     target_link_libraries(VocalPrepKaraoke PRIVATE juce::juce_audio_utils juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)
     target_compile_options(VocalPrepKaraoke PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
     target_compile_definitions(VocalPrepKaraoke PUBLIC
@@ -80,6 +87,7 @@ if(WIN32)
     foreach(target VocalPrepKaraoke_Standalone KaraokeTests)
         target_compile_options(${target} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
     endforeach()
+    target_compile_features(KaraokeTests PRIVATE cxx_std_20)
     target_include_directories(KaraokeTests PRIVATE src JUCE/modules)
     target_link_libraries(KaraokeTests PRIVATE VocalPrepKaraoke)
     set_target_properties(KaraokeTests PROPERTIES

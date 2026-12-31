@@ -2,8 +2,11 @@
 
 ## VocalPrep Karaoke for Windows
 
-Use headphones, select the microphone input, then click **MUTE** to start monitoring.
-**BYPASS** returns the selected mic to both outputs with the safety limiter still active.
+Use headphones and click **MUTE** to start monitoring. Input 1 and Input 2
+each have their own trim (±24 dB), mute, dynamics and Tune. Both start at
+0 dB and unmuted. Mono devices leave Mic 2 silent. Mute an unused input
+to suspend its processing. Two live inputs share a 2 dB headroom trim.
+**BYPASS** monitors the trimmed dry voices with safety limiting.
 **Audio Setup** changes the device, channels, sample rate and buffer size. Settings are
 stored in `%APPDATA%\VocalPrepKaraoke\audio_settings.xml`. **Reconnect** rescans devices.
 
@@ -34,7 +37,30 @@ supported buffer up to 128 samples. Yellow indicates shared Windows Audio or a m
 selected ASIO wrapper. Red indicates mute or a disconnected device. The latency
 readout estimates the round trip from driver-reported latencies or two buffers.
 Measure with a physical loopback to check the 8 ms target. Shared mode and some drivers
-can exceed it. Only the effect returns are delayed.
+can exceed it. Mic-only monitoring with tuning bypassed has no added lookahead.
+The mixed bus adds 16 samples of limiter lookahead. Pitch correction uses
+pitch-dependent grain delays. Driver latency excludes these and the beat FIFO.
+
+### Beat and tuning
+
+Beat input starts off. Select a stereo input pair starting at Input 3 or higher
+or Windows process loopback. Loopback captures other applications and excludes
+Karaoke itself. Route the original player away from the monitor output to
+avoid hearing both the original and processed beat. On Windows systems without
+process loopback support, use an interface loopback pair.
+
+| Preset | Beat Glue | Auto-Tune | Retune | Humanize |
+| --- | ---: | --- | ---: | ---: |
+| Pop / Nhạc trẻ | 65% | On | 22 ms | 35% |
+| Ballad / Bolero | 55% | On | 50 ms | 65% |
+| Mộc / Acoustic | 35% | Off | 75 ms | 80% |
+
+Preset changes set Auto Tone to 55%, 45% or 30% respectively and recall Tune
+on both microphones. Individual gains and mutes are preserved. The pitch meter
+follows the louder input. Auto follows the detected major or minor key and fades correction out below
+45% confidence. Use **Khóa Tone** or select a root and scale for manual tuning
+without a beat. Beat Duck displays the 2.2 kHz cut. Pitch displays the applied
+correction in cents, with the marker limited to ±50 cents.
 
 ## Build
 

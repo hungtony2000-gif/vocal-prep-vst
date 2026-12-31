@@ -2,6 +2,9 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_dsp/juce_dsp.h>
 #include "VocalDsp.h"
+#include "../Source/DSP/BeatKeyDetector.h"
+#include "../Source/DSP/SystemBeatInput.h"
+#include "../Source/DSP/VocalChannelStrip.h"
 
 #if ! VOCALPREP_KARAOKE_MODE
  #error This callback belongs only to the karaoke standalone app
@@ -16,14 +19,14 @@ struct Style {
     int echoHP, echoLP, preMs;
     float decay, damping;
     int roomHP, roomLP;
-    uint8_t reverb, echo;
+    uint8_t reverb, echo, tonePercent;
 };
 
 constexpr Style styles[] {
-    { "Pop / Nhạc trẻ",  "Plate", 210, 235, .22f, 350, 3800, 25, 1.4f, .50f, 280, 7500, 40, 32 },
-    { "Ballad / Bolero", "Hall",  350, 380, .34f, 300, 3200, 35, 2.4f, .65f, 320, 6000, 68, 58 },
+    { "Pop / Nhạc trẻ",  "Plate", 210, 235, .22f, 350, 3800, 25, 1.4f, .50f, 280, 7500, 40, 32, 55 },
+    { "Ballad / Bolero", "Hall",  350, 380, .34f, 300, 3200, 35, 2.4f, .65f, 320, 6000, 68, 58, 45 },
     // Acoustic starts silent on the echo bus. Manual echo uses short taps.
-    { "Mộc / Acoustic",  "Room",  210, 235, .22f, 350, 3800, 15,  .8f, .45f, 250, 8000, 22,  0 }
+    { "Mộc / Acoustic",  "Room",  210, 235, .22f, 350, 3800, 15,  .8f, .45f, 250, 8000, 22,  0, 30 }
 };
 
 // Publish the full selection in one lock-free operation at the block boundary.
@@ -83,9 +86,9 @@ struct Space {
         weight.setCurrentAndTargetValue(active ? 1.f : 0.f);
     }
 
-    void addWet(float dry, float echoScale, float roomScale, float* wet) {
+    void addWet(float dry, float echoScale, float roomScale, float* wet, float ambience=0) {
         const float gain = weight.getNextValue();
-        pre.pushSample(0, dry);
+        pre.pushSample(0, dry + ambience);
         const float delayed = pre.popSample(0);
         float tail[] {delayed, delayed};
         room.processStereo(tail, tail+1, 1);
@@ -109,73 +112,30 @@ struct WetDucker {
     }
 };
 
-struct LiveVocal {
-    Biquad hp, mid, harsh, air, eq, shelf;
-    EnvFollower gate, body, edge, high;
-    LinkedComp peak, level;
-    LinkedDeBreath breath;
-    WarmSaturator sat;
-    ParamSmoother gateDepth, gateThreshold, cut, brightness, warmth, amount;
-    unsigned counter = 0;
-    double rate = 48000;
-
-    void prepare(double sr) {
-        *this = {};
-        rate = sr;
-        hp.setHighpass(sr, 92);
-        mid.setBandpass(sr, 1000, .8);
-        harsh.setBandpass(sr, 3000, 1.5);
-        air.setBandpass(sr, 6800, .8);
-        gateDepth.prepare(sr, .015, 16);
-        gateThreshold.prepare(sr, .015, -50);
-        gate.setTimes(sr, .001, .24);
-        for (auto* env : { &body, &edge, &high }) env->setTimes(sr, .008, .085);
-        peak.prepare(sr, .002, .065);
-        level.prepare(sr, .025, .28);
-        breath.prepare(sr, 1);
-        sat.prepare(sr);
-        cut.prepare(sr, .045, 0);
-        brightness.prepare(sr, .15, 0);
-        warmth.prepare(sr, .025, .3);
-        amount.prepare(sr, .025, .55);
-    }
-
-    // Both lanes carry the same mic until the stereo sends, so evaluate once.
-    double process(double x) {
-        x = hp.process(x);
-        const double below = gateThreshold.next() - linToDb(gate.process(x));
-        const double knee = std::max(0., below + 5);
-        x *= dbToLin(-std::min(gateDepth.next(), below >= 5 ? below : knee*knee/20));
-        const double bodyDb = linToDb(body.process(mid.process(x)));
-        const double harshDb = linToDb(edge.process(harsh.process(x)));
-        const double airDb = linToDb(high.process(air.process(x)));
-        const double tone = amount.next();
-        cut.setTarget(bodyDb > -44 ? -std::clamp((harshDb-bodyDb+7.5)*tone*.65, 0., 4.5) : 0.);
-        brightness.setTarget(bodyDb > -38 ? std::clamp((bodyDb-airDb-14)*.55, -1.5, 4.)*tone : 0.);
-        const auto gain = cut.next(), lift = brightness.next();
-        if ((counter++ & 31) == 0) {
-            eq.setPeak(rate, 3000, 1.5, gain);
-            shelf.setHighShelf(rate, 6200, lift);
-        }
-        x = eq.process(x);
-        breath.process(&x, 1);
-        x *= peak.computeGainLin(std::abs(x), -10, 4);
-        x *= level.computeGainLin(std::abs(x), -21, 2.2);
-        return shelf.process(sat.process(x, warmth.next())) * 1.5;
-    }
-};
-
 struct KaraokeAudio final : juce::AudioIODeviceCallback {
-    // Only the parallel wet returns have delay lines.
+    // Direct monitor stays undelayed. Voiced tuning reads pitch-synchronous grains.
+    karaoke::BeatKeyDetector keyDetector;
+    karaoke::SystemBeatInput systemBeat;
+    karaoke::BeatGlueProcessor glue;
+    karaoke::VocalChannelStrip mic1Strip, mic2Strip;
+    int micIndex[2]{0,1};
+    juce::SmoothedValue<float> headroom;
+    static constexpr int chunk=512;
+    std::array<float,chunk> summedDryVocalBuffer{}, summedRaw{};
+    std::atomic<karaoke::TuneSettings> tuning{karaoke::TuneSettings::preset(0)};
+    std::atomic<float> beatDuck{0}, pitchCents{0};
+    // Negative values select silence (-1) or Windows process loopback (-2).
+    // Nonnegative values pack the two active JUCE input indices.
+    std::atomic<int> beatPair{-1};
+    int previousPair=-1;
     static constexpr int getLatencySamples() noexcept { return 0; }
     std::atomic<Fx> fx {Fx::preset(0)};
-    std::atomic<int> input {0}, gateMode {1};
+    std::atomic<int> gateMode {1};
     std::atomic<bool> mute {true}, bypass {false}, breath {true};
     std::atomic<float> levelDb {0}, tone {.55f}, warmth {.3f};
     std::atomic<float> inputPeak {0}, outputPeak {0};
     std::atomic<bool> limited {false};
     std::atomic<unsigned> heartbeat {0};
-    LiveVocal vocal;
     Space spaces[3];
     WetDucker ducker;
     juce::SmoothedValue<float> echoMix, roomMix, outputGain, monitor, processed;
@@ -184,11 +144,30 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
 
     void audioDeviceError(const juce::String&) override { deviceError = true; }
     void audioDeviceAboutToStart(juce::AudioIODevice* device) override {
+        // JUCE packs only active inputs into the callback.
+        const auto mask=device->getActiveInputChannels();
+        micIndex[0]=mask[0] ? 0 : -1;
+        micIndex[1]=mask[1] ? int(mask[0]) : -1;
         prepare(device->getCurrentSampleRate());
     }
-    void audioDeviceStopped() override {}
+    void audioDeviceStopped() override {
+        keyDetector.stop();
+        systemBeat.stop();
+        beatDuck=0; pitchCents=0;
+    }
+    bool firstBlock=true;
     void prepare(double sr) {
-        vocal.prepare(sr);
+        mic1Strip.prepare(sr);
+        mic2Strip.prepare(sr);
+        summedDryVocalBuffer.fill(0);
+        summedRaw.fill(0);
+        headroom.reset(sr,.015);
+        headroom.setCurrentAndTargetValue(1.f);
+        firstBlock=true;
+        keyDetector.prepare(sr);
+        systemBeat.prepare(sr);
+        glue.prepare(sr);
+        previousPair=beatPair.load();
         deviceError = false;
         ducker.prepare(sr);
         for (int i = 0; i < 3; ++i) spaces[i].prepare(sr, styles[i], fx.load().style == i);
@@ -207,33 +186,74 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
         float* const* outputs, int no, int count, const juce::AudioIODeviceCallbackContext&) override {
         juce::ScopedNoDenormals guard;
         ++heartbeat;
-        const int ch = input.load(), gate = gateMode.load();
+        const int gate = gateMode.load();
         const auto selection = fx.load();
-        const auto* mic = ch >= 0 && ch < ni ? inputs[ch] : nullptr;
+        const auto controls = tuning.load();
+        const int pairIndex=beatPair.load();
+        const bool changed=previousPair!=pairIndex;
+        if(changed) { keyDetector.resetSource(); glue.resetBus(); previousPair=pairIndex; }
+        const auto key=keyDetector.key.load();
+        const bool hasBeat=pairIndex!=-1;
+        const int left=pairIndex>=0 ? pairIndex&65535 : -1;
+        const int right=pairIndex>=0 ? pairIndex>>16 : -1;
+        const bool routed=left>=0 && right>=0 && left<ni && right<ni &&
+                          left!=micIndex[0] && left!=micIndex[1] && right!=micIndex[0] && right!=micIndex[1] && inputs[left] && inputs[right];
+        systemBeat.beginBlock(count,pairIndex==-2);
+        const karaoke::VocalChannelStrip::Params params{controls,key.root,gate,
+            key.minor?karaoke::Scale::minor:karaoke::Scale::major,
+            hasBeat && !changed ? key.confidence*.0001f : 0.f,tone.load(),warmth.load(),breath.load()};
+        const auto channel=[&](int i) { return i>=0 && i<ni ? inputs[i] : nullptr; };
+        const auto* mic1=channel(micIndex[0]);
+        const auto* mic2=ni>=2 ? channel(micIndex[1]) : nullptr;
+        const bool live1=mic1Strip.beginBlock(params,mic1!=nullptr,count);
+        const bool live2=mic2Strip.beginBlock(params,mic2!=nullptr,count);
+        const float pad=live1 && live2 ? .794328235f : 1.f;
+        if(firstBlock) headroom.setCurrentAndTargetValue(pad);
+        else headroom.setTargetValue(pad);
+        firstBlock=false;
         for (int i = 0; i < 3; ++i) spaces[i].weight.setTargetValue(i == selection.style ? 1.f : 0.f);
         echoMix.setTargetValue(.006f * selection.echo);
         roomMix.setTargetValue(.008f * selection.reverb);
         outputGain.setTargetValue(juce::Decibels::decibelsToGain(levelDb.load()));
-        vocal.gateDepth.setTarget(gate == 0 ? 0 : gate == 1 ? 16 : 30);
-        vocal.gateThreshold.setTarget(gate == 2 ? -42 : -50);
-        monitor.setTargetValue(mute || deviceError || !mic ? 0.f : 1.f);
+        monitor.setTargetValue(mute || deviceError || (!mic1 && !mic2) ? 0.f : 1.f);
         processed.setTargetValue(bypass ? 0.f : 1.f);
-        vocal.amount.setTarget(tone);
-        vocal.warmth.setTarget(warmth);
-        vocal.breath.mix.setTarget(breath ? 1 : 0);
-        float inMax = 0, outMax = 0;
+        float outMax = 0;
         constexpr double ceiling = .8912509381337456; // -1 dBFS
-        for (int i = 0; i < count; ++i) {
-            const float raw = mic ? mic[i] : 0.f;
-            inMax = std::max(inMax, std::abs(raw));
-            const auto dry = float(vocal.process(raw));
+        auto clean=[](float v) { return std::isfinite(v) && std::abs(v)<=10 ? v : 0.f; };
+        for(int base=0;base<count;base+=chunk) {
+          const int n=std::min(chunk,count-base);
+          for(int j=0;j<n;++j) {
+            const auto a=mic1Strip.process(mic1 ? clean(mic1[base+j]) : 0);
+            const auto b=mic2Strip.process(mic2 ? clean(mic2[base+j]) : 0);
+            const float g=headroom.getNextValue();
+            summedDryVocalBuffer[j]=(a.dry+b.dry)*g;
+            summedRaw[j]=(a.raw+b.raw)*g;
+          }
+          for(int j=0;j<n;++j) {
+            const int i=base+j;
+            const float dry=summedDryVocalBuffer[j], raw=summedRaw[j];
+            auto beat=routed ? karaoke::Stereo{clean(inputs[left][i]),clean(inputs[right][i])}
+                             : systemBeat.read();
+            if(hasBeat) keyDetector.push(.5f*(beat.left+beat.right));
+            const float active=processed.getNextValue();
+            const auto ambience=hasBeat ? glue.duck(beat,dry,controls.glue*.01f*active) : 0.f;
             const float echoScale = echoMix.getNextValue(), roomScale = roomMix.getNextValue();
             float wet[2] {}, pair[2];
-            for (auto& space : spaces) space.addWet(dry, echoScale, roomScale, wet);
+            for (auto& space : spaces) space.addWet(dry, echoScale, roomScale, wet, ambience);
             const float duck = ducker.gain(dry);
-            const float active = processed.getNextValue(), gain = monitor.getNextValue() * outputGain.getNextValue();
-            for (int c = 0; c < 2; ++c)
-                pair[c] = gain * ((1-active)*raw + active*(dry + duck*wet[c]));
+            const float gain=monitor.getNextValue();
+            const float vocalGain=outputGain.getNextValue();
+            const float mono=(1-active)*raw + active*dry;
+            karaoke::Stereo master{
+                beat.left + vocalGain*(mono+active*duck*wet[0]),
+                beat.right + vocalGain*(mono+active*duck*wet[1])
+            };
+            if(hasBeat) {
+                glue.compress(master);
+                if(glue.protect(master)) limited=true;
+            }
+            pair[0]=master.left*gain;
+            pair[1]=master.right*gain;
 
             // Linked instantaneous attack, including dry bypass.
             const auto pk = std::max(std::abs(pair[0]), std::abs(pair[1]));
@@ -244,7 +264,12 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
                 if (outputs[c]) outputs[c][i] = value;
                 outMax = std::max(outMax, std::abs(value));
             }
+          }
         }
+        const float p1=mic1Strip.endBlock(), p2=mic2Strip.endBlock();
+        const float inMax=std::max(p1,p2);
+        beatDuck=hasBeat ? glue.reduction() : 0;
+        pitchCents=p2>p1 ? mic2Strip.cents() : mic1Strip.cents();
         if (inMax > inputPeak.load()) inputPeak = inMax;
         if (outMax > outputPeak.load()) outputPeak = outMax;
     }

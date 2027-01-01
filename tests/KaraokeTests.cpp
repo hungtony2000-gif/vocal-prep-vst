@@ -151,32 +151,93 @@ static void testDuet() {
     a->audioDeviceStopped();
 }
 
+static void testRecovery() {
+    using namespace karaoke;
+    VocalAutoTuneProcessor tuner;
+    BeatGlueProcessor glue;
+    auto audio=std::make_unique<KaraokeAudio>();
+    audio->beatPair=(3<<16)|2;
+    audio->mute=false;
+    constexpr int n=128;
+    float voice[n]{}, beat[n], l[n],r[n];
+    const float* input[]{voice,nullptr,beat,beat};
+    float* out[]{l,r};
+    for(int sr : {48000,44100,48000}) {
+        audio->prepare(sr);
+        tuner.prepare(sr);
+        glue.prepare(sr);
+        std::fill_n(beat,n,.12f);
+        auto run=[&] {
+            audio->audioDeviceIOCallbackWithContext(input,4,out,2,n,{});
+            for(auto* channel:out) for(int i=0;i<n;++i)
+                check(std::abs(channel[i])<=.891251f,"invalid master output");
+        };
+        for(int i=0;i<10;++i) run();
+        for(float fault : {NAN,INFINITY,-INFINITY,8.01f,-9.f}) {
+            check(tuner.process(fault)==0 && tuner.process(.1f)==.1f,"tuner recovery");
+            Stereo signal{fault,.1f};
+            check(std::isfinite(glue.duck(signal,fault,1)) && signal.left==0,"duck recovery");
+            signal.left=fault;
+            glue.compress(signal);
+            check(signal.left==0 && signal.right>0,"linked compressor isolation");
+            signal.left=fault;
+            glue.protect(signal);
+            voice[32]=beat[73]=fault;
+            audio->limiter=fault;
+            run();
+            voice[32]=0; beat[73]=.12f;
+            run();
+            check(l[n-1]>.05f && r[n-1]>.05f,"blackout after bad sample");
+        }
+        input[0]=nullptr;
+        audio->audioDeviceError("transient");
+        for(int i=0;i<12;++i) run();
+        check(l[n-1]>.05f,"lost microphone silenced beat");
+        input[0]=voice;
+        audio->audioDeviceStopped();
+    }
+}
+
 static void testKeyWorker() {
     using namespace karaoke;
     auto major=std::make_unique<BeatKeyDetector>();
     auto minor=std::make_unique<BeatKeyDetector>();
+    auto intro=std::make_unique<BeatKeyDetector>();
+    intro->prepare(48000);
     major->prepare(48000); minor->prepare(44100);
-    auto feed=[](BeatKeyDetector& detector,int rate,int start,int root,int third) {
+    auto feed=[](BeatKeyDetector& detector,int rate,int start,int root,int third,float cents,float vocal=0) {
         for(int i=start;i<start+rate/10;++i) {
             double x=0;
             for(int step:{0,third,7,12})
-                x+=std::sin(2*kPi*440*std::exp2((root+step-69)/12.)*i/rate);
-            detector.push(float(.08*x));
+                x+=std::sin(2*kPi*440*std::exp2((root+step-69+cents*.01)/12.)*i/rate);
+            detector.push(float(.08*x),vocal);
         }
     };
     // Feed more often than the worker wakes so scheduler jitter cannot
     // leave an empty cycle immediately before the assertion.
     for(int n=0;n<60;++n) {
-        feed(*major,48000,n*4800,60,4);
-        feed(*minor,44100,n*4410,57,3);
+        feed(*major,48000,n*4800,60,4,37);
+        feed(*minor,44100,n*4410,57,3,-44);
+        // A changing intro including bass fundamentals, not just a static chord.
+        constexpr int roots[]{48,53,55,48};
+        feed(*intro,48000,n*4800,roots[(n/15)%4],4,24);
         Thread::sleep(100);
-        if(major->keyConfidence.load()>.85f && minor->keyConfidence.load()>.85f) break;
+
     }
+    const auto home=intro->key.load();
+    std::cout<<"Intro key "<<int(home.root)<<" minor "<<int(home.minor)<<" confidence "<<home.confidence/100.f<<"% offset "<<home.cents<<std::endl;
+    check(home.root==0 && !home.minor && home.confidence>=4500,"intro tonic");
     for(auto* d:{major.get(),minor.get()}) {
         auto key=d->key.load();
-        std::cout<<"Key "<<int(key.root)<<" minor "<<int(key.minor)<<" confidence "<<key.confidence/100.f<<"%\n";
+        std::cout<<"Key "<<int(key.root)<<" minor "<<int(key.minor)<<" confidence "<<key.confidence/100.f<<"%, "<<key.cents<<" cents\n";
+        check(std::abs(key.cents-(d==major.get()?37:-44))<4,"detuning compensation");
         check(key.confidence>=4500 && key.root==(d==major.get()?0:9) && key.minor==(d==minor.get()),"FFT key detector");
     }
+    for(int n=0;n<10;++n) {
+        feed(*major,48000,n*4800,62,3,0,.021f);
+        Thread::sleep(100);
+    }
+    check(major->keyConfidence.load()>=.45f && major->key.load().root==0,"hold key during singing");
     for(int i=0;i<40 && major->keyConfidence.load()>=.45f;++i) Thread::sleep(50);
     check(major->keyConfidence.load()<.45f,"stale beat confidence");
 }
@@ -190,6 +251,33 @@ int main(int argc, char** argv) {
         check(PNGImageFormat().writeImageToStream(shot,png),"PNG render");
         check(File::getCurrentWorkingDirectory().getChildFile("build/Karaoke.png")
             .replaceWithData(png.getData(),png.getDataSize()),"PNG save");
+        return 0;
+    }
+    if(argc==2 && String(argv[1])=="--probe-recovery") {
+        ScopedJuceInitialiser_GUI init;
+        auto host=std::make_unique<KaraokeHolder>(false);
+        auto& audio=host->audio;
+        audio.beatPair=-2;
+        auto& manager=host->manager;
+        check(manager.initialise(2,2,nullptr,true).isEmpty(),"WASAPI init");
+        check(manager.getCurrentAudioDeviceType()=="Windows Audio","expected shared device");
+        manager.addAudioCallback(&audio);
+        Thread::sleep(800);
+        for(int scenario=0;scenario<3;++scenario) {
+            if(scenario==0) audio.audioDeviceError("simulated driver error");
+            if(scenario==1) audio.preparedRate=audio.preparedRate==48000?44100:48000;
+            if(scenario==2) {
+                manager.getCurrentAudioDevice()->stop();
+                for(int i=0;i<4;++i) host->checkStream();
+            }
+            host->checkStream();
+            const unsigned start=audio.heartbeat.load();
+            Thread::sleep(1000);
+            check(host->running() && audio.heartbeat.load()>start && audio.mute &&
+                  audio.preparedRate==roundToInt(manager.getCurrentAudioDevice()->getCurrentSampleRate()),
+                  "WASAPI recovery");
+            std::cout<<"Recovered "<<scenario<<": "<<audio.heartbeat.load()-start<<" callbacks"<<std::endl;
+        }
         return 0;
     }
     if (argc == 2 && (String(argv[1]) == "--probe-asio" || String(argv[1])=="--probe-shared")) {
@@ -226,6 +314,7 @@ int main(int argc, char** argv) {
         manager.closeAudioDevice();
         return 0;
     }
+    testRecovery();
     testKeyWorker();
     testMixedCallback();
     testDuet();

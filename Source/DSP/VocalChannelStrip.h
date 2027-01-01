@@ -16,6 +16,7 @@ public:
         Scale scale;
         float confidence, tone, warmth;
         bool breath;
+        float cents{};
     };
     struct Sample { float raw{}, dry{}; };
     void prepare(double sr);

@@ -65,10 +65,22 @@ void SystemBeatInput::capture() {
     ComPtr<IAudioCaptureClient> stream;
     if(FAILED(client->GetService(IID_PPV_ARGS(&stream))) || FAILED(client->Start())) return;
     unavailable=false;
+    auto lastPacket=juce::Time::getMillisecondCounter();
+    bool received=false;
     while(enabled && !threadShouldExit()) {
         UINT32 count=0;
         if(FAILED(stream->GetNextPacketSize(&count))) break;
-        if(!count) { wait(2); continue; }
+        if(!count) {
+            // Silent packets are healthy. No packets at all can mean an
+            // invalidated endpoint, even when GetNextPacketSize succeeds.
+            // Process loopback can be idle before the first player starts.
+            const auto timeout=received ? 2500u : 10000u;
+            if(juce::Time::getMillisecondCounter()-lastPacket>timeout) break;
+            wait(2);
+            continue;
+        }
+        received=true;
+        lastPacket=juce::Time::getMillisecondCounter();
         BYTE* bytes=nullptr;
         DWORD state=0;
         if(FAILED(stream->GetBuffer(&bytes,&count,&state,nullptr,nullptr))) break;
@@ -89,7 +101,7 @@ void SystemBeatInput::beginBlock(int frames,bool selected) noexcept {
     enabled.store(selected,std::memory_order_relaxed);
     remaining=0;
     int ready=fifo.getNumReady();
-    if(!selected) { fifo.finishedRead(ready); primed=false; return; }
+    if(!selected || unavailable.load()) { fifo.finishedRead(ready); primed=false; return; }
     const int target=std::max(rate/40,frames*2);
     if(ready>target*3) { fifo.finishedRead(ready-target); ready=target; }
     if(ready<frames) primed=false;

@@ -62,6 +62,19 @@ follows the louder input. Auto follows the detected major or minor key and fades
 without a beat. Beat Duck displays the 2.2 kHz cut. Pitch displays the applied
 correction in cents, with the marker limited to ±50 cents.
 
+For automatic detection, let the instrumental intro play with both mics quiet.
+The detector analyses 8192-sample windows only when the beat exceeds −45 dBFS
+and both voices are below −34 dBFS. It holds the last key while singing and
+compensates for detuning up to half a semitone in Auto. Use **−** or **+**
+to lock a neighbouring key. These buttons change the vocal scale only.
+Release **Khóa Tone** to follow the beat again.
+
+The device watchdog retries the selected stream on a driver fault, a sample
+rate mismatch or two seconds of missing callbacks. Windows process loopback
+reconnects independently. The optional muted Windows probes are
+`KaraokeTests.exe --probe-recovery`, `--probe-shared` and `--probe-asio`.
+A driver xrun count of −1 means the measurement is unavailable.
+
 ## Build
 
 Use Visual Studio C++ x64 build tools, a Windows SDK and CMake 3.22 or newer.

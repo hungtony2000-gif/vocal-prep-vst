@@ -12,6 +12,7 @@ class Console final : public Component, private Timer {
     Slider micGain[2];
     TextButton micMute[2],micTune[2];
     float micPeak[2]{};
+    TextButton lower{"-"}, higher{"+"};
     TextButton lockKey{String::fromUTF8("Khóa Tone")};
     Slider glue, speed, human;
     StringArray notes{"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
@@ -78,7 +79,7 @@ public:
         }
     }
     explicit Console(bool connect=true) : host(connect) {
-        for (auto* b : { &driver, &reconnect, &setup, &hide, &mute, &bypass, &breath, &lockKey, preset, preset+1, preset+2 }) {
+        for (auto* b : { &driver, &reconnect, &setup, &hide, &mute, &bypass, &breath, &lower, &higher, &lockKey, preset, preset+1, preset+2 }) {
             addAndMakeVisible(b);
             b->setColour(TextButton::buttonColourId, Colour(0xff283247));
             b->setColour(TextButton::buttonOnColourId, b == &mute ? red : b == &bypass ? warning : accent);
@@ -184,6 +185,16 @@ public:
             savePending=true;
         };
         root.onChange=scale.onChange=[this] { saveTune(); };
+        for(auto* button:{&lower,&higher}) {
+            button->onClick=[this,button] {
+                const auto key=audio.keyDetector.key.load();
+                const auto t=audio.tuning.load();
+                const int base=t.root<0 ? key.root : t.root;
+                root.setSelectedId(2+(base+(button==&lower ? 11 : 1))%12,dontSendNotification);
+                if(t.root<0) scale.setSelectedId(key.minor?2:1,dontSendNotification);
+                saveTune();
+            };
+        }
         lockKey.onClick=[this] {
             const auto key=audio.keyDetector.key.load();
             const bool locked=lockKey.getToggleState();
@@ -277,6 +288,8 @@ public:
         for (int i = 0; i < 3; ++i) gate[i].setBounds(674 + i*61, 356, 56, 30);
         breath.setBounds(580, 399, 278, 34);
         beatInput.setBounds(40,509,188,30);
+        lower.setBounds(236,470,36,29);
+        higher.setBounds(515,470,36,29);
         lockKey.setBounds(239,509,90,30);
         root.setBounds(336,509,76,30);
         scale.setBounds(419,509,132,30);
@@ -328,8 +341,8 @@ public:
         g.fillRoundedRectangle(24,462,852,146,14);
         label(String::fromUTF8("HÒA BEAT & AUTO-TUNE"),40,473,186,15,accent,Justification::centredLeft);
         g.setColour(background);
-        g.fillRoundedRectangle(236,470,315,29,8);
-        label(keyText,238,473,311,14,warning);
+        g.fillRoundedRectangle(278,470,231,29,8);
+        label(keyText,280,473,227,14,warning);
         label(String::fromUTF8("Hòa Beat"),562,470,102,14,accent);
         label(String::fromUTF8("Tốc độ Tune"),663,470,102,14,Colour(0xffbbbfff));
         label(String::fromUTF8("Tự nhiên"),764,470,102,14,warning);
@@ -373,7 +386,13 @@ private:
             saveTicks=0; savePending=false; host.persist();
         }
         const auto k=audio.keyDetector.key.load();
-        keyText=audio.systemBeat.unavailable && host.beatStart==-2 ? String::fromUTF8("Loopback không khả dụng") :
+        const auto settings=audio.tuning.load();
+        const bool manual=settings.root>=0;
+        lower.setEnabled(manual || k.confidence>0);
+        higher.setEnabled(manual || k.confidence>0);
+        keyText=manual ? "Tone Beat: "+notes[settings.root]+
+            (settings.scale==karaoke::Scale::minor ? "m" : settings.scale==karaoke::Scale::major ? "" : " chromatic")+" (Lock)" :
+            audio.systemBeat.unavailable && host.beatStart==-2 ? String::fromUTF8("Loopback không khả dụng") :
             k.confidence==0 ? String("Tone Beat: --") :
             "Tone Beat: "+notes[k.root]+(k.minor?"m":"")+" ("+String(juce::roundToInt(k.confidence*.01f))+"%)";
         duckDb=audio.beatDuck.load();

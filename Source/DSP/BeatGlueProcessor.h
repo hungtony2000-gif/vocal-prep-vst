@@ -29,6 +29,8 @@ private:
     std::array<std::array<float,16>,3> phase{};
     int head=0, hold=0;
     float ceilingGain=1, target=1, step=0;
+    int remaining{};
+    float mid{},low{},midStep{},lowStep{};
     float envelope{}, strength{}, depth{}, gr{}, busPower{};
 };
 }

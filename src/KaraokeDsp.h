@@ -5,6 +5,7 @@
 #include "../Source/DSP/BeatKeyDetector.h"
 #include "../Source/DSP/SystemBeatInput.h"
 #include "../Source/DSP/VocalChannelStrip.h"
+#include "../Source/DSP/SampleSafety.h"
 
 #if ! VOCALPREP_KARAOKE_MODE
  #error This callback belongs only to the karaoke standalone app
@@ -93,9 +94,15 @@ struct Space {
         float tail[] {delayed, delayed};
         room.processStereo(tail, tail+1, 1);
         for (int c = 0; c < 2; ++c) {
-            const float echo = feedback[c].process(repeats[c].popSample(0));
-            repeats[c].pushSample(0, dry + echo*profile->feedback);
-            wet[c] += gain * (echo * echoScale + roomEQ[c].process(tail[c]) * roomScale);
+            auto filter=[](WetFilter& f,float v) {
+                const float result=f.process(karaoke::safeSample(v));
+                if(karaoke::validSample(result)) return result;
+                f.hp.reset(); f.lp.reset();
+                return 0.f;
+            };
+            const float echo = filter(feedback[c],repeats[c].popSample(0));
+            repeats[c].pushSample(0, karaoke::safeSample(dry + echo*profile->feedback));
+            wet[c] += gain * (echo * echoScale + filter(roomEQ[c],tail[c]) * roomScale);
         }
     }
 };
@@ -135,6 +142,8 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
     std::atomic<float> levelDb {0}, tone {.55f}, warmth {.3f};
     std::atomic<float> inputPeak {0}, outputPeak {0};
     std::atomic<bool> limited {false};
+    std::atomic<int> preparedRate{0};
+    std::array<float,chunk> detectorVoice{};
     std::atomic<unsigned> heartbeat {0};
     Space spaces[3];
     WetDucker ducker;
@@ -157,6 +166,7 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
     }
     bool firstBlock=true;
     void prepare(double sr) {
+        preparedRate=juce::roundToInt(sr);
         mic1Strip.prepare(sr);
         mic2Strip.prepare(sr);
         summedDryVocalBuffer.fill(0);
@@ -185,7 +195,6 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
     void audioDeviceIOCallbackWithContext(const float* const* inputs, int ni,
         float* const* outputs, int no, int count, const juce::AudioIODeviceCallbackContext&) override {
         juce::ScopedNoDenormals guard;
-        ++heartbeat;
         const int gate = gateMode.load();
         const auto selection = fx.load();
         const auto controls = tuning.load();
@@ -201,7 +210,7 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
         systemBeat.beginBlock(count,pairIndex==-2);
         const karaoke::VocalChannelStrip::Params params{controls,key.root,gate,
             key.minor?karaoke::Scale::minor:karaoke::Scale::major,
-            hasBeat && !changed ? key.confidence*.0001f : 0.f,tone.load(),warmth.load(),breath.load()};
+            hasBeat && !changed ? key.confidence*.0001f : 0.f,tone.load(),warmth.load(),breath.load(),float(key.cents)};
         const auto channel=[&](int i) { return i>=0 && i<ni ? inputs[i] : nullptr; };
         const auto* mic1=channel(micIndex[0]);
         const auto* mic2=ni>=2 ? channel(micIndex[1]) : nullptr;
@@ -215,18 +224,20 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
         echoMix.setTargetValue(.006f * selection.echo);
         roomMix.setTargetValue(.008f * selection.reverb);
         outputGain.setTargetValue(juce::Decibels::decibelsToGain(levelDb.load()));
-        monitor.setTargetValue(mute || deviceError || (!mic1 && !mic2) ? 0.f : 1.f);
+        monitor.setTargetValue(mute || (!hasBeat && !mic1 && !mic2) ? 0.f : 1.f);
         processed.setTargetValue(bypass ? 0.f : 1.f);
         float outMax = 0;
         constexpr double ceiling = .8912509381337456; // -1 dBFS
-        auto clean=[](float v) { return std::isfinite(v) && std::abs(v)<=10 ? v : 0.f; };
+        constexpr auto clean=karaoke::safeSample;
         for(int base=0;base<count;base+=chunk) {
           const int n=std::min(chunk,count-base);
           for(int j=0;j<n;++j) {
             const auto a=mic1Strip.process(mic1 ? clean(mic1[base+j]) : 0);
             const auto b=mic2Strip.process(mic2 ? clean(mic2[base+j]) : 0);
             const float g=headroom.getNextValue();
-            summedDryVocalBuffer[j]=(a.dry+b.dry)*g;
+            // Don't let out-of-phase singers cancel the detector gate.
+            detectorVoice[j]=std::max(std::abs(a.dry),std::abs(b.dry));
+            summedDryVocalBuffer[j]=clean((a.dry+b.dry)*g);
             summedRaw[j]=(a.raw+b.raw)*g;
           }
           for(int j=0;j<n;++j) {
@@ -234,7 +245,7 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
             const float dry=summedDryVocalBuffer[j], raw=summedRaw[j];
             auto beat=routed ? karaoke::Stereo{clean(inputs[left][i]),clean(inputs[right][i])}
                              : systemBeat.read();
-            if(hasBeat) keyDetector.push(.5f*(beat.left+beat.right));
+            if(hasBeat) keyDetector.push(.5f*(beat.left+beat.right),detectorVoice[j]);
             const float active=processed.getNextValue();
             const auto ambience=hasBeat ? glue.duck(beat,dry,controls.glue*.01f*active) : 0.f;
             const float echoScale = echoMix.getNextValue(), roomScale = roomMix.getNextValue();
@@ -248,24 +259,27 @@ struct KaraokeAudio final : juce::AudioIODeviceCallback {
                 beat.left + vocalGain*(mono+active*duck*wet[0]),
                 beat.right + vocalGain*(mono+active*duck*wet[1])
             };
+            master={clean(master.left),clean(master.right)};
             if(hasBeat) {
                 glue.compress(master);
                 if(glue.protect(master)) limited=true;
             }
-            pair[0]=master.left*gain;
-            pair[1]=master.right*gain;
+            pair[0]=clean(master.left*gain);
+            pair[1]=clean(master.right*gain);
+            if(!std::isfinite(limiter) || limiter<=0 || limiter>1) limiter=1;
 
             // Linked instantaneous attack, including dry bypass.
             const auto pk = std::max(std::abs(pair[0]), std::abs(pair[1]));
             if (pk > ceiling) limited = true;
             limiter = std::min(limiter + release*(1-limiter), ceiling/std::max(1.e-9f, pk));
             for (int c = 0; c < no; ++c) {
-                const float value = float(pair[c%2]*limiter);
+                const float value = clean(float(pair[c%2]*limiter));
                 if (outputs[c]) outputs[c][i] = value;
                 outMax = std::max(outMax, std::abs(value));
             }
           }
         }
+        ++heartbeat;
         const float p1=mic1Strip.endBlock(), p2=mic2Strip.endBlock();
         const float inMax=std::max(p1,p2);
         beatDuck=hasBeat ? glue.reduction() : 0;

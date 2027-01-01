@@ -1,5 +1,6 @@
 #include "VocalAutoTuneProcessor.h"
 #include <algorithm>
+#include "SampleSafety.h"
 #include <cmath>
 #include <numbers>
 
@@ -67,7 +68,7 @@ void VocalAutoTuneProcessor::detect() noexcept {
     hz=std::clamp(f,75.f,1000.f);
     confidence=best;
 }
-void VocalAutoTuneProcessor::beginBlock(const TuneSettings& s,int root,Scale scale,float keyConfidence,int frames) noexcept {
+void VocalAutoTuneProcessor::beginBlock(const TuneSettings& s,int root,Scale scale,float keyConfidence,int frames,float cents) noexcept {
     wet=target=0;
     if(!s.enabled || (s.root<0 && keyConfidence<.45f)) {
         lastNote=-1; confidence=hz=0;
@@ -76,7 +77,8 @@ void VocalAutoTuneProcessor::beginBlock(const TuneSettings& s,int root,Scale sca
     detect();
     if(confidence<=.75f) { lastNote=-1; return; }
     if(s.root>=0) { root=s.root; scale=s.scale; }
-    const float note=69.f+12.f*std::log2(hz/440.f);
+    const float offset=s.root<0 ? std::clamp(safeSample(cents*.01f),-.5f,.5f) : 0.f;
+    const float note=69.f+12.f*std::log2(hz/440.f)-offset;
     const float human=.01f*s.humanize;
     // Tune the slowly moving centre, leaving part of 4-7 Hz vibrato intact.
     if(lastNote<0 || std::abs(note-centre)>1.1f) centre=note;
@@ -92,6 +94,7 @@ void VocalAutoTuneProcessor::beginBlock(const TuneSettings& s,int root,Scale sca
     wet=1;
 }
 float VocalAutoTuneProcessor::read(float back) const noexcept {
+    if(!std::isfinite(back) || back<2 || back+3>historyCount) return 0;
     int d=int(back);
     const int i=(write-d)&(length-1);
     // Cubic interpolation keeps the top end stable as fractional delay moves.
@@ -101,6 +104,16 @@ float VocalAutoTuneProcessor::read(float back) const noexcept {
     return b+.5f*t*(c-a+t*(2*a-5*b+4*c-e+t*(3*(b-c)+e-a)));
 }
 float VocalAutoTuneProcessor::process(float x) noexcept {
+    // Invalidate history logically. No large buffer clear on a fault.
+    auto recover=[this]() noexcept {
+        pos=filled=phase=0;
+        sum=mix=wet=target=hz=confidence=shift=period=delay=0;
+        lastNote=-1;
+        historyCount=0;
+        return 0.f;
+    };
+    if(!validSample(x)) return recover();
+    historyCount=std::min(length,historyCount+1);
     sum+=x;
     if(++phase==factor) {
         signal[pos]=sum/factor;
@@ -124,6 +137,6 @@ float VocalAutoTuneProcessor::process(float x) noexcept {
         y=std::lerp(x,std::lerp(read(delay+period),read(delay),w),mix);
     }
     write=(write+1)&(length-1);
-    return y;
+    return validSample(y) ? y : recover();
 }
 }

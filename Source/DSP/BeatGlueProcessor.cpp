@@ -1,5 +1,6 @@
 #include "BeatGlueProcessor.h"
 #include <algorithm>
+#include "SampleSafety.h"
 #include <cmath>
 #include <numbers>
 
@@ -13,6 +14,10 @@ BeatGlueProcessor::Filter::Parts BeatGlueProcessor::Filter::tick(float x) noexce
     const float v = a*(s+g*(x-t)), low = t+g*v;
     s = 2*v-s;
     t = 2*low-t;
+    if(!validSample(s) || !validSample(t) || !validSample(k*v)) {
+        s=t=0;
+        return {};
+    }
     return {low, k*v, x-low-k*v};
 }
 void BeatGlueProcessor::prepare(double rate) noexcept {
@@ -38,17 +43,28 @@ void BeatGlueProcessor::prepare(double rate) noexcept {
 }
 
 float BeatGlueProcessor::duck(Stereo& beat, float vocal, float amount) noexcept {
+    amount=std::clamp(safeSample(amount),0.f,1.f);
+    vocal=safeSample(vocal);
     strength += smooth*(amount-strength);
     const float power = vocal*vocal;
     envelope += (power>envelope?attack:release)*(power-envelope);
     // Soft activation from the noise floor up to a normal singing level.
     const float u = std::clamp((std::sqrt(envelope)-.006f)/.065f,0.f,1.f);
     depth = strength*u*u*(3-2*u);
-    const float mid = std::expm1(-.115129255f*3.5f*depth);
-    const float low = std::expm1(-.115129255f*2.f*depth);
+    // SVF poles stay fixed. Interpolate the two dynamic peak gains.
+    if(remaining==0) {
+        midStep=(std::expm1(-.115129255f*3.5f*depth)-mid)/32;
+        lowStep=(std::expm1(-.115129255f*2.f*depth)-low)/32;
+        remaining=32;
+    }
+    --remaining;
+    mid+=midStep;
+    low+=lowStep;
     auto apply = [&](Channel& c, float& x) {
+        if(!validSample(x)) { c.mid.s=c.mid.t=c.low.s=c.low.t=x=0; return; }
         x += mid*c.mid.tick(x).band;
         x += low*c.low.tick(x).band;
+        if(!validSample(x)) c.mid.s=c.mid.t=c.low.s=c.low.t=x=0;
     };
     apply(channels[0],beat.left);
     apply(channels[1],beat.right);
@@ -58,7 +74,8 @@ float BeatGlueProcessor::duck(Stereo& beat, float vocal, float amount) noexcept 
 
 void BeatGlueProcessor::resetBus() noexcept {
     ahead.fill({});
-    head=hold=0;
+    head=hold=remaining=0;
+    mid=low=midStep=lowStep=0;
     ceilingGain=target=1;
     step=gr=busPower=envelope=depth=strength=0;
     for(auto* filter:{&channels[0].mid,&channels[0].low,&channels[1].mid,&channels[1].low,&highPass,&lowPass})
@@ -68,6 +85,7 @@ void BeatGlueProcessor::resetBus() noexcept {
 // The mixed bus gets 16 samples of lookahead for four-phase peak sensing.
 // The original linked sample limiter remains the final guard in every mode.
 bool BeatGlueProcessor::protect(Stereo& master) noexcept {
+    master={safeSample(master.left),safeSample(master.right)};
     ahead[head]=master;
     float peak=std::max(std::abs(master.left),std::abs(master.right));
     for(const auto& taps:phase) {
@@ -95,6 +113,7 @@ bool BeatGlueProcessor::protect(Stereo& master) noexcept {
 }
 
 void BeatGlueProcessor::compress(Stereo& master) noexcept {
+    master={safeSample(master.left),safeSample(master.right)};
     const float p = .5f*(master.left*master.left+master.right*master.right);
     busPower += smooth*(p-busPower);
     const float over = 10.f*std::log10(busPower+1.e-12f)+16.f;

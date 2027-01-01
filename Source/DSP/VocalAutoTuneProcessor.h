@@ -21,7 +21,7 @@ static_assert(sizeof(TuneSettings)==8 && std::atomic<TuneSettings>::is_always_lo
 class VocalAutoTuneProcessor {
 public:
     void prepare(double sampleRate) noexcept;
-    void beginBlock(const TuneSettings&, int root, Scale, float confidence, int frames) noexcept;
+    void beginBlock(const TuneSettings&, int root, Scale, float confidence, int frames, float cents=0) noexcept;
     float process(float x) noexcept;
     float cents() const noexcept { return shift*100*mix; }
     float frequency() const noexcept { return hz; }
@@ -31,7 +31,7 @@ private:
     static constexpr int window=1024, length=16384;
     std::array<float,window> signal{};
     std::array<float,length> buffer{};
-    int pos{}, filled{}, write{}, factor=1, phase{}, lastNote=-1;
+    int historyCount{}, pos{}, filled{}, write{}, factor=1, phase{}, lastNote=-1;
     float rate{}, sum{}, hz{}, confidence{}, centre{}, target{}, shift{}, coefficient{};
     float period{}, delay{}, mix{}, fade{}, wet{};
     float correlation(int lag) const noexcept;

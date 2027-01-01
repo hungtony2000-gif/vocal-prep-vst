@@ -94,7 +94,8 @@ public:
     const File settings = File::getSpecialLocation(File::userApplicationDataDirectory)
                             .getChildFile("VocalPrepKaraoke/audio_settings.xml");
 
-    explicit KaraokeHolder(bool connect=true) {
+    const bool saveSettings;
+    explicit KaraokeHolder(bool connect=true) : saveSettings(connect) {
         if(!connect) return;
         if (auto xml = XmlDocument::parse(settings)) restoreFx(audio, *xml);
         manager.addAudioCallback(&audio);
@@ -141,6 +142,7 @@ public:
         persist();
     }
     void persist() {
+        if(!saveSettings) return;
         const bool connected = running();
         auto xml = connected ? manager.createStateXml() : XmlDocument::parse(settings);
         if (!xml) xml = std::make_unique<XmlElement>("DEVICESETUP");
@@ -168,11 +170,11 @@ public:
             xml->setAttribute("audioDeviceInChans",inputs.toString(2));
             if (open(*xml)) {
                 refresh();
-                if (!asio()) schedule();
+                retryHardware=false;
                 return;
             }
         }
-        if (!openHardware()) openShared();
+        if (!openHardware()) { retryHardware=true; openShared(); }
         refresh();
     }
 
@@ -180,6 +182,28 @@ private:
     String topology;
     int ticks = 0;
     unsigned lastBeat = 0;
+    int missed=0;
+    bool retryHardware=false;
+    int recoveryPair=-1;
+    void restartStream(int rate) {
+        const int route=beatStart;
+        const bool wasAsio=asio();
+        auto xml=manager.createStateXml();
+        manager.closeAudioDevice();
+        pending=0; missed=0;
+        if(xml && rate>0) xml->setAttribute("audioDeviceRate",rate);
+        if(!xml || !open(*xml)) {
+            if(xml) xml->removeAttribute("audioDeviceRate");
+            if(!xml || !open(*xml)) {
+                if(wasAsio) { retryHardware=true; recoveryPair=route; }
+                openShared();
+                if(route>=0) chooseBeat(-1);
+                schedule();
+            }
+        }
+        refresh();
+        lastBeat=audio.heartbeat.load();
+    }
     double pending = 0;
     bool busy = false;
 
@@ -242,8 +266,11 @@ private:
             if (t->getTypeName() != "Windows Audio") continue;
             XmlElement xml("DEVICESETUP");
             xml.setAttribute("deviceType", t->getTypeName());
-            xml.setAttribute("audioInputDeviceName", t->getDeviceNames(true)[t->getDefaultDeviceIndex(true)]);
-            xml.setAttribute("audioOutputDeviceName", t->getDeviceNames(false)[t->getDefaultDeviceIndex(false)]);
+            const auto inputs=t->getDeviceNames(true), outputs=t->getDeviceNames(false);
+            const auto in=t->getDefaultDeviceIndex(true), out=t->getDefaultDeviceIndex(false);
+            if(!isPositiveAndBelow(in,inputs.size()) || !isPositiveAndBelow(out,outputs.size())) return;
+            xml.setAttribute("audioInputDeviceName",inputs[in]);
+            xml.setAttribute("audioOutputDeviceName",outputs[out]);
             xml.setAttribute("audioDeviceRate", 48000);
             xml.setAttribute("audioDeviceBufferSize", 128);
             if (open(xml)) return;
@@ -264,44 +291,50 @@ private:
         mapBeat();
         persist();
     }
-    void schedule() { pending = Time::getMillisecondCounterHiRes() + 1500; }
+    void schedule() { if(!pending) pending = Time::getMillisecondCounterHiRes() + 1500; }
     void changeListenerCallback(ChangeBroadcaster*) override {
         refresh();
         if (!running()) schedule();
     }
-    void timerCallback() override {
+    void timerCallback() override { checkStream(); }
+public:
+    void checkStream() {
         if (configuring || panelOpen || busy) return;
         ScopedValueSetter<bool> lock(busy, true);
-        if (audio.deviceError && !pending) schedule();
-        if (++ticks >= 4) {
-            ticks = 0;
-            const unsigned now = audio.heartbeat.load();
-            if (!running()) {
-                if (!pending) schedule();
-            } else if (now == lastBeat) {
-                manager.closeAudioDevice();
-                topology = scan();
-                openShared();
-                refresh();
-                schedule();
-            } else if (!asio() && !pending) {
-                const auto devices = scan();
-                if (devices != topology) {
-                    topology = devices;
-                    schedule();
-                }
+        const auto now=audio.heartbeat.load();
+        auto* device=manager.getCurrentAudioDevice();
+        const int rate=device ? roundToInt(device->getCurrentSampleRate()) : 0;
+        const bool rateChanged=rate>0 && rate!=audio.preparedRate.load();
+        missed=now==lastBeat ? missed+1 : 0;
+        lastBeat=now;
+        if(device && (rateChanged || audio.deviceError || missed>=4)) {
+            restartStream(rate);
+            return;
+        }
+        if(!running() && !pending) schedule();
+        if(++ticks>=4) {
+            ticks=0;
+            if(running() && !asio() && !pending) {
+                const auto devices=scan();
+                if(devices!=topology) { topology=devices; schedule(); }
             }
-            lastBeat = now;
         }
         if (pending && Time::getMillisecondCounterHiRes() >= pending) {
             pending = 0;
-            if (running() && asio()) return;
+            if (running() && asio()) { retryHardware=false; return; }
             topology = scan();
             if (!running() && asio()) {
                 manager.closeAudioDevice();
                 openShared();
-            } else if (!openHardware() && !running()) {
-                openShared();
+            } else if (retryHardware || !running()) {
+                if(openHardware()) {
+                    retryHardware=false;
+                    refresh();
+                    if(recoveryPair>=2 && beatStart==-1) chooseBeat(recoveryPair);
+                    recoveryPair=-1;
+                    return;
+                }
+                if(!running()) openShared();
             }
             refresh();
         }

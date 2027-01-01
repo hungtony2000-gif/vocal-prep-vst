@@ -1,5 +1,6 @@
 #include "VocalChannelStrip.h"
 #include "../../src/VocalDsp.h"
+#include "SampleSafety.h"
 
 namespace karaoke {
 struct VocalChannelStrip::Core {
@@ -93,7 +94,7 @@ bool VocalChannelStrip::beginBlock(const Params& p,bool connected,int frames) no
     core->breath.mix.setTarget(p.breath ? 1 : 0);
     auto settings=p.tune;
     settings.enabled=autoTune.load();
-    tuner.beginBlock(settings,p.root,p.scale,p.confidence,frames);
+    tuner.beginBlock(settings,p.root,p.scale,p.confidence,frames,p.cents);
     return live;
 }
 VocalChannelStrip::Sample VocalChannelStrip::process(float x) noexcept {
@@ -102,7 +103,10 @@ VocalChannelStrip::Sample VocalChannelStrip::process(float x) noexcept {
     if(g==0) { asleep=true; return {}; }
     x*=trim.getNextValue();
     blockPeak=std::max(blockPeak,std::abs(x));
-    return {x*g,tuner.process(float(core->process(x)))*g};
+    x=safeSample(x);
+    const float dry=float(core->process(x));
+    if(!validSample(dry)) core->prepare(rate);
+    return {x*g,tuner.process(dry)*g};
 }
 float VocalChannelStrip::endBlock() noexcept {
     if(blockPeak>peak.load()) peak=blockPeak;
